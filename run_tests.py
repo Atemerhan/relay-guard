@@ -1,4 +1,4 @@
-"""Run the 20 Relay Guard cases and print a pass-rate report."""
+"""Run all Relay Guard cases and print a pass-rate report."""
 import json
 import os
 import sys
