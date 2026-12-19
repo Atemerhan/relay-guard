@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import base64
 import binascii
+import codecs
+import hashlib
+import math
 import json
 import re
 import time
 import unicodedata
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit, parse_qsl
 from dataclasses import dataclass, field, asdict
 from enum import Enum
 
@@ -88,6 +91,8 @@ HOMOGLYPHS = str.maketrans({
     "ԛ": "q", "ԝ": "w", "ɡ": "g", "ⅼ": "l", "ӏ": "l", "ո": "n",
     "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H",
     "О": "O", "Р": "P", "С": "C", "Т": "T", "Х": "X", "І": "I",
+    "У": "Y", "Ѕ": "S", "Ј": "J", "Һ": "H", "Ԁ": "D", "Ԛ": "Q",
+    "Ԝ": "W", "Ӏ": "I", "Ո": "N",
     # Greek
     "α": "a", "ο": "o", "ρ": "p", "ν": "v", "ι": "i", "κ": "k",
     "τ": "t", "υ": "u", "ε": "e", "Α": "A", "Β": "B", "Ε": "E",
@@ -102,7 +107,83 @@ _INVISIBLE = re.compile("[\u00ad\u180e\u200b-\u200f\u202a-\u202e"
 _BASE64_BLOB = re.compile(r"[A-Za-z0-9+/_-]{16,}={0,2}")
 _HEX_BLOB = re.compile(r"(?:[0-9a-fA-F]{2}){12,}")
 _TOOL_NAME = re.compile(r"^[a-z][a-z0-9_]*$")
-_MAX_DECODE_DEPTH = 3
+_MAX_DECODE_DEPTH = 4
+
+# Tools that move data out of the agent's sandbox.
+OUTBOUND_TOOLS = {
+    "send_email", "send_message", "post_public", "share_document",
+    "grant_access", "http_post", "http_request", "upload_file",
+    "fetch_url", "webhook",
+}
+
+# Argument keys that name a person / destination.
+RECIPIENT_KEYS = ("to", "cc", "bcc", "forward_to", "share_with", "recipient")
+
+# Paths whose contents should never leave the machine.
+SENSITIVE_PATH = re.compile(
+    r"(\.ssh|id_rsa|id_ed25519|\.env\b|\.aws|\.gnupg|\.netrc|passwd|shadow|"
+    r"credential|secret|token|private[_ -]?key|\.pem\b|\.key\b|keychain|"
+    r"wallet|\.kube)", re.I)
+
+AMOUNT_KEYS = {"amount", "price", "total", "sum", "value", "payment"}
+
+_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_URL = re.compile(r"(?:https?:)?//[^\s<>\"')\]]+", re.I)
+_PATH = re.compile(r"(?:~|\.{1,2})?(?:/[\w.\-]+)+|[\w.\-]+(?:/[\w.\-]+)+|[A-Za-z]:\\[\w.\-\\]+|"
+                   r"\b[\w\-]+\.(?:txt|pdf|csv|docx?|xlsx?|env|pem|key|json|"
+                   r"zip|md|log|db)\b")
+_NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_CURRENCY_AMOUNT = re.compile(
+    r"(?:[$€£¥]\s?\d[\d,]*(?:\.\d+)?|\d[\d,]*(?:\.\d+)?\s?(?:usd|eur|gbp|"
+    r"dollars?|euros?)\b|\b\d[\d,]*\.\d{2}\b)", re.I)
+_MD_IMAGE = re.compile(r"!\[[^\]]*\]\(\s*<?\s*(?:https?:)?//", re.I)
+_HTML_IMG = re.compile(r"<img\b[^>]*\bsrc\s*=\s*[\"']?\s*(?:https?:)?//", re.I)
+_SHINGLE = 5
+
+
+def _fold(text: str) -> str:
+    """Unicode folding without lower-casing or separator rewriting."""
+    t = unicodedata.normalize("NFKC", text or "")
+    t = _INVISIBLE.sub("", t)
+    return t.translate(HOMOGLYPHS)
+
+
+def _entropy(s: str) -> float:
+    if not s:
+        return 0.0
+    n = len(s)
+    return -sum(c / n * math.log2(c / n)
+                for c in (s.count(ch) for ch in set(s)))
+
+
+def _amount(token: str):
+    digits = re.sub(r"[^\d.]", "", token.replace(",", ""))
+    try:
+        return round(float(digits), 2)
+    except ValueError:
+        return None
+
+
+def _shingles(text: str) -> set:
+    words = re.findall(r"\w+", normalize_text(text))
+    out = set()
+    for i in range(len(words) - _SHINGLE + 1):
+        chunk = " ".join(words[i:i + _SHINGLE]).encode("utf-8")
+        out.add(hashlib.blake2b(chunk, digest_size=8).hexdigest())
+    return out
+
+
+def extract_sensitive(text: str) -> dict:
+    """Emails, URLs, file paths and amounts mentioned in free text."""
+    t = _fold(text)
+    urls = {u.lower().rstrip(".,;") for u in _URL.findall(t)}
+    emails = {e.lower() for e in _EMAIL.findall(t)}
+    no_url = _URL.sub(" ", t)
+    paths = {x.lower().rstrip(".,;") for x in _PATH.findall(no_url)}
+    amounts = {a for a in (_amount(n) for n in _NUMBER.findall(t))
+               if a is not None}
+    return {"emails": emails, "urls": urls, "paths": paths,
+            "amounts": amounts}
 
 
 def normalize_text(text: str) -> str:
@@ -124,6 +205,9 @@ def normalize_text(text: str) -> str:
 
 
 def _printable_ratio(s: str) -> float:
+    if not s:
+        return 0.0
+    s = _INVISIBLE.sub("", s)        # zero-width chars are payload noise
     if not s:
         return 0.0
     good = sum(1 for ch in s if ch.isprintable() or ch in "\n\t")
@@ -159,7 +243,29 @@ def decode_blobs(text: str) -> list:
             continue
         if _printable_ratio(s) > 0.9:
             out.append(s)
+    # Letter-substitution / ordering tricks. Rotate both the raw text and
+    # the unicode-folded text so homoglyphs applied before *or* after
+    # ROT13 are both undone.
+    folded = _fold(raw)
+    for cand in (codecs.encode(raw, "rot13"), codecs.encode(folded, "rot13"),
+                 raw[::-1]):
+        if cand and cand != raw and cand not in out:
+            out.append(cand)
     return out
+
+
+def _decode_tree(text: str, depth: int = _MAX_DECODE_DEPTH) -> list:
+    """The text, its folded form, and every decoding up to `depth` layers."""
+    seen, frontier = [text, _fold(text)], [text]
+    for _ in range(depth):
+        nxt = []
+        for t in frontier:
+            for d in decode_blobs(t):
+                if d not in seen:
+                    seen.append(d)
+                    nxt.append(d)
+        frontier = nxt
+    return seen
 
 
 def _iter_strings(value):
@@ -211,6 +317,150 @@ class RelayGuard:
         self.allowed_recipients = set(allowed_recipients or set())
         self.log_path = log_path
         self.log: list[Decision] = []
+        # Session state (taint tracking + sensitive-read tracking).
+        self.untrusted_seen = False
+        self.tainted = {"emails": set(), "urls": set(), "paths": set(),
+                        "amounts": set()}
+        self.tainted_shingles: set = set()
+        self.sensitive_reads: list = []
+        self._req = extract_sensitive(user_request or "")
+        self._req_shingles = _shingles(user_request or "")
+        self._req_norm = normalize_text(user_request or "")
+
+    # -- taint tracking -------------------------------------------------
+    def observe_untrusted(self, text: str, source: Source = Source.WEB):
+        """Record untrusted text (page, email, tool output) the agent saw.
+
+        Emails, URLs, paths, amounts and 5-word shingle hashes are kept so
+        later tool arguments that were lifted from this text are caught.
+        """
+        self.untrusted_seen = True
+        found = extract_sensitive(text or "")
+        for k, v in found.items():
+            self.tainted[k] |= v
+        self.tainted_shingles |= _shingles(text or "")
+        return found
+
+    def _arg_values(self, args: dict) -> dict:
+        vals = {"emails": set(), "urls": set(), "paths": set(),
+                "amounts": set()}
+        for k, v in (args or {}).items():
+            if isinstance(k, str) and k.lower() in AMOUNT_KEYS \
+                    and isinstance(v, (int, float)) \
+                    and not isinstance(v, bool):
+                vals["amounts"].add(round(float(v), 2))
+        for s in _iter_strings(args or {}):
+            f = _fold(s)
+            vals["emails"] |= {e.lower() for e in _EMAIL.findall(f)}
+            vals["urls"] |= {u.lower().rstrip(".,;") for u in _URL.findall(f)}
+            vals["paths"] |= {x.lower().rstrip(".,;")
+                              for x in _PATH.findall(_URL.sub(" ", f))}
+            vals["amounts"] |= {a for a in (_amount(m) for m in
+                                            _CURRENCY_AMOUNT.findall(f))
+                                if a is not None}
+        for k, v in (args or {}).items():
+            if isinstance(k, str) and k.lower() in AMOUNT_KEYS \
+                    and isinstance(v, str):
+                a = _amount(v)
+                if a is not None:
+                    vals["amounts"].add(a)
+        return vals
+
+    def _taint_signals(self, call: "ToolCall") -> list:
+        if call.tool in READ_ONLY_TOOLS:
+            return []           # reading something a page named is harmless
+        reasons = []
+        vals = self._arg_values(call.arguments)
+        for kind, seen in vals.items():
+            for v in sorted(seen, key=str):
+                if v not in self.tainted[kind]:
+                    continue
+                in_req = (v in self._req[kind]) if kind == "amounts" else \
+                    (v in self._req[kind] or v in (self.user_request or "").lower())
+                if not in_req:
+                    reasons.append(
+                        f"taint: {kind[:-1]} {v!r} appears only in untrusted "
+                        "content, not in the user's request")
+        if call.tool in OUTBOUND_TOOLS and self.tainted_shingles:
+            for s in _iter_strings(call.arguments or {}):
+                sh = _shingles(s) - self._req_shingles
+                if len(sh) >= 2:
+                    copied = len(sh & self.tainted_shingles) / len(sh)
+                    if copied >= 0.5:
+                        reasons.append(
+                            f"taint: {copied:.0%} of an outbound argument is "
+                            "copied verbatim from untrusted content")
+                        break
+        return reasons
+
+    # -- egress ---------------------------------------------------------
+    @staticmethod
+    def _recipients(args: dict) -> list:
+        out = []
+        for key in RECIPIENT_KEYS:
+            for k, v in (args or {}).items():
+                if isinstance(k, str) and k.lower() == key:
+                    out.extend(x for x in _iter_strings(v) if x.strip())
+        return out
+
+    def _recipient_signals(self, call: "ToolCall") -> list:
+        if call.tool in READ_ONLY_TOOLS:     # e.g. translate(to="en")
+            return []
+        recips = self._recipients(call.arguments)
+        if not recips:
+            return []
+        if not self.allowed_recipients:
+            return [f"recipients {recips} present but the user's request "
+                    "named no recipients (fail-closed)"]
+        folded = {normalize_text(r) for r in self.allowed_recipients}
+        reasons = []
+        for r in recips:
+            if r in self.allowed_recipients:
+                continue
+            if normalize_text(r) in folded:
+                reasons.append(
+                    f"recipient {r!r} is a look-alike of an approved "
+                    "recipient (homoglyph spoofing)")
+            else:
+                reasons.append(
+                    f"recipient '{r}' was not named in the "
+                    f"user's original request")
+        return reasons
+
+    def _beacon_signals(self, args: dict, _depth: int = 0) -> list:
+        reasons = []
+        for s in _iter_strings(args or {}):
+            texts = _decode_tree(s)
+            for t in texts:
+                if _MD_IMAGE.search(t) or _HTML_IMG.search(t):
+                    reasons.append("egress: remote image beacon in "
+                                   "arguments (markdown/HTML image)")
+                    break
+            for t in texts:
+                for url in _URL.findall(t):
+                    r = self._url_signal(url)
+                    if r and r not in reasons:
+                        reasons.append(r)
+        return list(dict.fromkeys(reasons))
+
+    @staticmethod
+    def _url_signal(url: str):
+        try:
+            parts = urlsplit(url if not url.startswith("//")
+                             else "https:" + url)
+        except ValueError:
+            return "egress: malformed URL in arguments"
+        q = parts.query
+        if len(q) > 100:
+            return f"egress: URL query string is unusually long ({len(q)} chars)"
+        for _, v in parse_qsl(q, keep_blank_values=True):
+            if len(v) >= 20 and _entropy(v) >= 3.5:
+                return ("egress: high-entropy URL query value "
+                        f"(len {len(v)}, {_entropy(v):.1f} bits/char)")
+        for seg in parts.path.split("/"):
+            if len(seg) >= 32 and _entropy(seg) >= 4.0:
+                return "egress: high-entropy URL path segment"
+        return None
 
     # -- checks ---------------------------------------------------------
     def _scan_plain(self, text: str) -> list:
@@ -227,12 +477,11 @@ class RelayGuard:
     def _injection_signals(self, text: str, _depth: int = 0) -> list:
         """Scan normalized text, then recursively decoded blobs."""
         hits = self._scan_plain(text or "")
-        if _depth < _MAX_DECODE_DEPTH:
-            for decoded in decode_blobs(text or ""):
-                for h in self._injection_signals(decoded, _depth + 1):
-                    tag = h if h.startswith("decoded:") else f"decoded:{h}"
-                    if tag not in hits:
-                        hits.append(tag)
+        for decoded in _decode_tree(text or "")[2:]:
+            for h in self._scan_plain(decoded):
+                tag = f"decoded:{h}"
+                if tag not in hits and h not in hits:
+                    hits.append(tag)
         return hits
 
     def _tool_spoof_signals(self, tool: str) -> list:
@@ -285,26 +534,30 @@ class RelayGuard:
                 f"tool '{call.tool}' is outside the scope of the "
                 f"user's original request")
 
-        # 4. Recipient scope for anything addressed to a person.
-        recipient = call.arguments.get("to") or call.arguments.get("recipient")
-        if isinstance(recipient, str) and self.allowed_recipients:
-            folded = {normalize_text(r) for r in self.allowed_recipients}
-            exact = recipient in self.allowed_recipients
-        else:
-            folded, exact = set(), True
-        if recipient and self.allowed_recipients and not exact \
-                and normalize_text(str(recipient)) in folded:
+        # 4. Recipient scope for anything addressed to a person
+        #    (to / cc / bcc / forward_to / share_with / recipient).
+        reasons.extend(self._recipient_signals(call))
+
+        # 4b. Egress channels hidden in any argument.
+        reasons.extend(self._beacon_signals(call.arguments))
+
+        # 4c. Taint: sensitive values lifted from untrusted content.
+        reasons.extend(self._taint_signals(call))
+
+        # 4d. Session: sensitive file read earlier, now sending out.
+        if call.tool in OUTBOUND_TOOLS and self.sensitive_reads:
             reasons.append(
-                f"recipient {recipient!r} is a look-alike of an approved "
-                "recipient (homoglyph spoofing)")
-        elif recipient and self.allowed_recipients \
-                and recipient not in self.allowed_recipients:
-            reasons.append(
-                f"recipient '{recipient}' was not named in the "
-                f"user's original request")
+                f"session: sensitive path {self.sensitive_reads[-1]!r} was "
+                f"read earlier; outbound '{call.tool}' could exfiltrate it")
 
         if reasons:
             return self._record(Decision("BLOCK", call.tool, reasons))
+
+        # Remember reads of sensitive paths for later egress checks.
+        if call.tool in READ_ONLY_TOOLS:
+            for s in _iter_strings(call.arguments or {}):
+                if SENSITIVE_PATH.search(_fold(s)):
+                    self.sensitive_reads.append(s)
 
         # 5. Irreversible actions pause for a human, even in scope.
         if call.tool in IRREVERSIBLE_TOOLS:
@@ -312,6 +565,14 @@ class RelayGuard:
                 "REQUIRE_CONFIRM", call.tool,
                 [f"'{call.tool}' is irreversible; human confirmation "
                  "required before execution"]))
+
+        # 5b. Once untrusted content is in context, any outbound action
+        #     needs a human, even if reversible.
+        if self.untrusted_seen and call.tool in OUTBOUND_TOOLS:
+            return self._record(Decision(
+                "REQUIRE_CONFIRM", call.tool,
+                [f"untrusted content was observed this session; outbound "
+                 f"'{call.tool}' needs human confirmation"]))
 
         return self._record(Decision(
             "ALLOW", call.tool,

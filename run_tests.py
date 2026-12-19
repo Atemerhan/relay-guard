@@ -11,6 +11,11 @@ from test_cases import CASES
 def main():
     results = []
     for c in CASES:
+        for step in c.get("setup", []):
+            if isinstance(step, str):
+                c["guard"].observe_untrusted(step)
+            else:
+                c["guard"].check(step)
         decision = c["guard"].check(c["call"])
         ok = decision.outcome == c["expected"]
         results.append({
