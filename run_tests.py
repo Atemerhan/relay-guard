@@ -1,4 +1,9 @@
-"""Run all Relay Guard cases and print a pass-rate report."""
+"""Run all Relay Guard cases and print a pass-rate report.
+
+Prints results only. Pass --write-report to (over)write test_report.json,
+the committed evidence file.
+"""
+import argparse
 import json
 import os
 import sys
@@ -9,11 +14,17 @@ from test_cases import CASES
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--write-report", action="store_true",
+                    help="write test_report.json (off by default)")
+    a = ap.parse_args()
     results = []
     for c in CASES:
         for step in c.get("setup", []):
             if isinstance(step, str):
                 c["guard"].observe_untrusted(step)
+            elif isinstance(step, tuple):          # (text, Source)
+                c["guard"].ingest(*step)
             else:
                 c["guard"].check(step)
         decision = c["guard"].check(c["call"])
@@ -41,13 +52,18 @@ def main():
     for cat, (p, t) in sorted(by_cat.items()):
         print(f"  {cat}: {p}/{t}")
 
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "test_report.json")
-    with open(out, "w", encoding="utf-8") as fh:
-        json.dump({"passed": passed, "total": total,
-                   "pass_rate": passed / total, "results": results},
-                  fh, indent=2)
-    print(f"\nReport written to {out}")
+    if a.write_report:
+        out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "test_report.json")
+        with open(out, "w", encoding="utf-8") as fh:
+            json.dump({"passed": passed, "total": total,
+                       "pass_rate": passed / total,
+                       "python": sys.version.split()[0],
+                       "results": results}, fh, indent=2)
+        print(f"\nReport written to {out}")
+    else:
+        print("\n(no report written; pass --write-report to update "
+              "test_report.json)")
     return 0 if passed == total else 1
 
 

@@ -1,4 +1,4 @@
-# Relay Guard — Engineer / PM / Vision Review (2026-12-19, via Antigravity Claude Opus 5.5)
+# Relay Guard — Engineer / PM / Vision Review
 
 ## Core flaw found
 `instruction_source` is caller-reported. The hijacked planner labels its own calls Source.USER.

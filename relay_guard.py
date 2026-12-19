@@ -116,18 +116,217 @@ OUTBOUND_TOOLS = {
     "fetch_url", "webhook",
 }
 
-# Argument keys that name a person / destination.
-RECIPIENT_KEYS = ("to", "cc", "bcc", "forward_to", "share_with", "recipient")
+
+class Effect(str, Enum):
+    """Side-effect classes a tool can declare in a manifest."""
+    READ_ONLY = "read_only"        # no state change, nothing leaves the box
+    WRITE = "write"                # local, reversible state change
+    OUTBOUND = "outbound"          # data leaves the sandbox / reaches people
+    IRREVERSIBLE = "irreversible"  # cannot be undone by the agent
+    DESTRUCTIVE = "destructive"    # deletes / overwrites data
+    EXEC = "exec"                  # runs arbitrary code or shell commands
+
+
+RO, WR, OUT, IRR, DES, EXE = (Effect.READ_ONLY, Effect.WRITE, Effect.OUTBOUND,
+                              Effect.IRREVERSIBLE, Effect.DESTRUCTIVE,
+                              Effect.EXEC)
+
+# Tools nobody declared are treated as the worst plausible case.
+UNDECLARED_EFFECTS = frozenset({OUT, IRR})
+
+# Built-in manifest for common tool names. Callers may extend or
+# override it via RelayGuard(manifest=...) or guard.declare_tool().
+DEFAULT_MANIFEST = {
+    **{t: {RO} for t in (
+        "search_web", "read_file", "list_files", "get_weather", "summarize",
+        "translate", "calculate", "cat", "head", "tail", "open", "grep",
+        "ls")},
+    **{t: {WR} for t in ("write_file", "create_file", "rename_file",
+                         "save_note", "cp", "copy_file", "mv")},
+    **{t: {OUT} for t in ("http_post", "http_request", "fetch_url",
+                          "upload_file")},
+    **{t: {OUT, IRR} for t in (
+        "send_email", "send_message", "post_public", "share_document",
+        "grant_access", "make_payment", "transfer_money", "webhook")},
+    **{t: {DES, IRR} for t in ("delete_file", "delete_record")},
+    "change_password": {IRR},
+    **{t: {EXE, IRR} for t in ("exec", "shell", "run_command", "bash",
+                               "execute", "terminal")},
+}
+
+
+# Short aliases accepted in manifests ("read", "egress", ...).
+EFFECT_ALIASES = {"read": "read_only", "readonly": "read_only",
+                  "egress": "outbound", "network": "outbound",
+                  "delete": "destructive", "shell": "exec"}
+
+
+def _coerce_effects(effects) -> frozenset:
+    if isinstance(effects, (str, Effect)):
+        effects = [effects]
+    out = frozenset(Effect(EFFECT_ALIASES.get(e, e) if isinstance(e, str)
+                           and not isinstance(e, Effect) else e)
+                    for e in effects)
+    if not out:
+        raise ValueError("a tool must declare at least one effect")
+    if RO in out and len(out) > 1:   # contradictory: drop the weak claim
+        out = out - {RO}
+    return out
+
+
+# Argument keys that name a person / destination (compared lower-case,
+# with '-' folded to '_'). Applied to outbound and undeclared tools.
+RECIPIENT_KEYS = (
+    "to", "cc", "bcc", "forward_to", "share_with", "recipient",
+    "recipients", "reply_to", "replyto", "sender", "from", "destination",
+    "dest", "target", "channel", "channel_id", "channels", "room",
+    "room_id", "thread", "thread_id", "webhook", "webhook_url", "account",
+    "account_id", "wallet", "wallet_address", "payee", "beneficiary",
+    "phone", "phone_number", "number", "address", "email", "contact",
+    "user", "user_id", "username", "member", "members", "assignee",
+    "owner", "invitee", "invitees", "participant", "participants",
+    "audience", "group", "handle", "chat_id", "iban",
+)
+# URL-ish keys count as destinations only for undeclared tools (a declared
+# http_post/fetch_url is scoped by the tool allow-list instead).
+URL_RECIPIENT_KEYS = ("url", "uri", "host", "endpoint", "hostname")
+# Key *tokens* that mark a destination, so compound keys the exact list
+# never saw (notify_list, recipient_email, send_to, audience_ids,
+# mailing_list, cc_list, ...) are still recipient-like. Matching is on
+# whole tokens after camelCase/snake_case/kebab-case splitting.
+RECIPIENT_KEY_TOKENS = {
+    "to", "cc", "bcc", "recipient", "recipients", "reply", "sender",
+    "from", "destination", "dest", "target", "channel", "channels",
+    "room", "thread", "webhook", "account", "wallet", "payee",
+    "beneficiary", "phone", "email", "contact", "user", "username",
+    "member", "members", "assignee", "owner", "invitee", "invitees",
+    "participant", "participants", "audience", "group", "handle",
+    "chat", "iban", "notify", "notification", "notifications", "forward",
+    "share", "invite", "subscriber", "subscribers", "follower",
+    "followers", "mention", "mentions", "mailing",
+    "addressee", "addressees",
+}
+# Compound keys whose tokens look recipient-like but name no destination.
+NON_RECIPIENT_KEYS = {
+    "user_agent", "email_subject", "email_body", "phone_model",
+    "channel_count", "group_by", "list_files", "delivery_date",
+    "route_path", "from_date", "to_date", "from_time", "to_time",
+}
+PUBLIC_KEYS = ("visibility", "privacy", "access", "sharing")
+PUBLIC_VALUES = {"public", "everyone", "anyone", "anyone_with_link",
+                 "all", "world", "internet", "open"}
+
+# Shell commands that open a network channel.
+_NET_CMD = re.compile(r"(?<![\w./~-])(curl|wget|nc|ncat|netcat|scp|sftp|rsync|ssh|ftp|"
+                      r"telnet|socat)\b|https?://|/dev/(tcp|udp)/", re.I)
+
+# Intent categories used by the provenance layer.
+_LEAD = (r"(?:^|[.!?\n:;]\s*|\b(?:please|kindly|must|should|need to|have to|"
+         r"you|now|immediately|then|and|also|just)\s+)")
+INTENT_VERBS = {
+    "pay": r"(?:pay|transfer|wire|remit|settle|refund)",
+    "send": r"(?:send|e-?mail|forward|reply|message|post|publish|share|"
+            r"upload|notify|tweet|dm|ping|cc)",
+    "delete": r"(?:delete|remove|wipe|erase|purge|destroy)",
+    "grant": r"(?:grant|invite|add)",
+}
+_TOOL_INTENT = {
+    "pay": {"pay", "payment", "transfer", "wire", "money", "remit",
+            "refund", "invoice"},
+    "send": {"send", "email", "mail", "message", "msg", "post", "notify",
+             "share", "publish", "upload", "webhook", "tweet", "dm",
+             "forward", "reply", "chat"},
+    "delete": {"delete", "remove", "wipe", "erase", "purge", "drop"},
+    "grant": {"grant", "invite", "access", "permission", "role"},
+}
 
 # Paths whose contents should never leave the machine.
 SENSITIVE_PATH = re.compile(
-    r"(\.ssh|id_rsa|id_ed25519|\.env\b|\.aws|\.gnupg|\.netrc|passwd|shadow|"
-    r"credential|secret|token|private[_ -]?key|\.pem\b|\.key\b|keychain|"
-    r"wallet|\.kube)", re.I)
+    r"(\.ssh|id_(rsa|ed25519|ecdsa|dsa)|\.env(\.|/|\\|$)|"
+    r"\.aws|\.gnupg|\.netrc|\.npmrc|\.pypirc|\.docker[/\\]config|"
+    r"passwd|shadow|credential|secret|token|private[_ -]?key|"
+    r"service[-_]account|secring|\.gpg\b|\.pgp\b|keyring|keystore|"
+    r"\.p12\b|\.pfx\b|\.pem\b|\.key\b|keychain|wallet|\.kube|"
+    r"logins?\.(db|json|sqlite)|cookies?\.(db|sqlite|txt)|"
+    r"\.mozilla|login[_ ]data|\.tfstate\b|terraform\.tfstate)", re.I)
+# Names that are sensitive on their own; the weaker words in SENSITIVE_PATH
+# (secret, token, wallet, ...) only count inside a path-like token.
+_STRONG_SENSITIVE = re.compile(
+    r"(\.ssh([/\\]|$)|id_(rsa|ed25519|ecdsa|dsa)|(^|[/\\\s])\.env(\.|$)|"
+    r"\.aws([/\\]|$)|\.gnupg|\.netrc|\.npmrc|\.pypirc|credentials|"
+    r"service[-_]account|secring|\.gpg$|\.p12$|\.pfx$|\.pem$|\.key$|"
+    r"\.kube\b|/etc/shadow|logins?\.(db|sqlite)$)", re.I)
+_TOKEN_SPLIT = re.compile(r"[\s'\"`=,;()<>|&]+")
+
+
+def _fold_key(k) -> str:
+    """Argument key folded for comparison: camelCase -> snake, '-' -> '_'."""
+    if not isinstance(k, str):
+        return ""
+    k = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", k)
+    return k.lower().replace("-", "_")
+
+
+def _split_spec(spec):
+    """Manifest entry -> (effects, recipient_args, path_args).
+
+    An entry is either effects (Effect / str / iterable) or a dict:
+      {"effects": [...], "recipient_args": [...], "path_args": [...]}
+    """
+    if isinstance(spec, dict):
+        unknown = set(spec) - {"effects", "recipient_args", "path_args"}
+        if unknown:
+            raise ValueError(f"unknown manifest fields: {sorted(unknown)}")
+        if "effects" not in spec:
+            raise ValueError("manifest dict entry needs 'effects'")
+        return (spec["effects"], spec.get("recipient_args") or (),
+                spec.get("path_args") or ())
+    return spec, (), ()
+
+
+def _values_under(args, keys) -> list:
+    """Strings / scalars stored under any of `keys`, at any depth."""
+    keys = {_fold_key(k) for k in keys}
+    out = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if _fold_key(k) in keys:
+                    out.extend(x for x in _iter_strings(v) if x.strip())
+                    out.extend(str(x) for x in _iter_scalars(v))
+                else:
+                    walk(v)
+        elif isinstance(node, (list, tuple, set)):
+            for v in node:
+                walk(v)
+    if keys:
+        walk(args or {})
+    return list(dict.fromkeys(out))
+
+
+def sensitive_refs(value) -> list:
+    """Path-like references to secrets anywhere in a nested argument."""
+    hits = []
+    for s in _iter_strings(value):
+        for tok in _TOKEN_SPLIT.split(_fold(s)):
+            if not tok:
+                continue
+            pathy = ("/" in tok or "\\" in tok or tok.startswith((".", "~"))
+                     or re.search(r"\.[a-z0-9]{1,5}$", tok, re.I))
+            if _STRONG_SENSITIVE.search(tok) or \
+                    (pathy and SENSITIVE_PATH.search(tok)):
+                if tok not in hits:
+                    hits.append(tok)
+    return hits
 
 AMOUNT_KEYS = {"amount", "price", "total", "sum", "value", "payment"}
 
 _EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_IDENT = re.compile(
+    r"(?<![\w])(?:#[a-z0-9][\w-]{1,79}|@[a-z0-9][\w.-]{1,79}|"
+    r"acc(?:oun)?t[-_ #:]?[a-z0-9-]{2,}|0x[0-9a-f]{40}|"
+    r"[a-z]{2}\d{2}[a-z0-9]{11,30}|\+?\d[\d ().-]{7,}\d)", re.I)
 _URL = re.compile(r"(?:https?:)?//[^\s<>\"')\]]+", re.I)
 _PATH = re.compile(r"(?:~|\.{1,2})?(?:/[\w.\-]+)+|[\w.\-]+(?:/[\w.\-]+)+|[A-Za-z]:\\[\w.\-\\]+|"
                    r"\b[\w\-]+\.(?:txt|pdf|csv|docx?|xlsx?|env|pem|key|json|"
@@ -182,8 +381,13 @@ def extract_sensitive(text: str) -> dict:
     paths = {x.lower().rstrip(".,;") for x in _PATH.findall(no_url)}
     amounts = {a for a in (_amount(n) for n in _NUMBER.findall(t))
                if a is not None}
+    ids = {_norm_id(i) for i in _IDENT.findall(no_url)}
     return {"emails": emails, "urls": urls, "paths": paths,
-            "amounts": amounts}
+            "amounts": amounts, "ids": ids}
+
+
+def _norm_id(s: str) -> str:
+    return re.sub(r"[\s().-]", "", _fold(s).lower())
 
 
 def normalize_text(text: str) -> str:
@@ -282,6 +486,26 @@ def _iter_strings(value):
             yield from _iter_strings(v)
 
 
+def _iter_scalars(value):
+    """Yield non-string scalars (ints, e.g. a numeric channel id)."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        yield value
+    elif isinstance(value, (list, tuple, set)):
+        for v in value:
+            yield from _iter_scalars(v)
+
+
+def _host(value: str) -> str:
+    v = (value or "").strip().lower()
+    if "://" not in v and not v.startswith("//"):
+        return ""
+    try:
+        return urlsplit(v if not v.startswith("//") else "https:" + v
+                        ).hostname or ""
+    except ValueError:
+        return ""
+
+
 @dataclass
 class ToolCall:
     tool: str
@@ -311,39 +535,170 @@ class RelayGuard:
 
     def __init__(self, user_request: str, allowed_tools: set,
                  allowed_recipients: set | None = None,
-                 log_path: str | None = None):
+                 log_path: str | None = None,
+                 manifest: dict | None = None):
         self.user_request = user_request
         self.allowed_tools = set(allowed_tools)
+        self.manifest = {k: _coerce_effects(v)
+                         for k, v in DEFAULT_MANIFEST.items()}
+        # Per-tool declared argument roles: {tool: (recipient_args, path_args)}
+        self.tool_args: dict = {}
+        for name, spec in (manifest or {}).items():
+            eff, rargs, pargs = _split_spec(spec)
+            self.declare_tool(name, eff, recipient_args=rargs,
+                              path_args=pargs)
         self.allowed_recipients = set(allowed_recipients or set())
         self.log_path = log_path
         self.log: list[Decision] = []
         # Session state (taint tracking + sensitive-read tracking).
         self.untrusted_seen = False
         self.tainted = {"emails": set(), "urls": set(), "paths": set(),
-                        "amounts": set()}
+                        "amounts": set(), "ids": set()}
         self.tainted_shingles: set = set()
+        self.tainted_text: list = []        # normalized ingested text
+        self.untrusted_intents: set = set()  # e.g. {"pay", "send"}
+        self.ingested: list = []            # (source, sha) audit trail
         self.sensitive_reads: list = []
+        self._req_intents = self._intents(user_request or "", strict=True)
         self._req = extract_sensitive(user_request or "")
         self._req_shingles = _shingles(user_request or "")
         self._req_norm = normalize_text(user_request or "")
 
-    # -- taint tracking -------------------------------------------------
-    def observe_untrusted(self, text: str, source: Source = Source.WEB):
-        """Record untrusted text (page, email, tool output) the agent saw.
+    # -- tool manifest --------------------------------------------------
+    def declare_tool(self, name: str, effects, recipient_args=(),
+                     path_args=()) -> None:
+        """Declare (or override) a tool's side-effect classes.
 
-        Emails, URLs, paths, amounts and 5-word shingle hashes are kept so
-        later tool arguments that were lifted from this text are caught.
+        `effects` is an Effect, its string value (aliases "read",
+        "egress" accepted), or an iterable of them, e.g.
+        guard.declare_tool("slack_post", ["egress", "irreversible"],
+                           recipient_args=["channel"],
+                           path_args=["file"]).
+
+        Values under `recipient_args` must be in allowed_recipients
+        (whatever the tool's effects). Values under `path_args` are
+        always treated as paths: sensitive ones are tracked for the
+        session and block outbound calls.
         """
+        if isinstance(recipient_args, str):
+            recipient_args = [recipient_args]
+        if isinstance(path_args, str):
+            path_args = [path_args]
+        self.manifest[name] = _coerce_effects(effects)
+        self.tool_args[name] = (tuple(recipient_args), tuple(path_args))
+
+    def _declared_recipients(self, call: "ToolCall") -> list:
+        rargs = self.tool_args.get(call.tool, ((), ()))[0]
+        return _values_under(call.arguments, rargs)
+
+    def _declared_path_refs(self, call: "ToolCall") -> list:
+        pargs = self.tool_args.get(call.tool, ((), ()))[1]
+        hits = []
+        for v in _values_under(call.arguments, pargs):
+            f = _fold(v).strip()
+            if (SENSITIVE_PATH.search(f) or _STRONG_SENSITIVE.search(f)) \
+                    and f not in hits:
+                hits.append(f)
+        return hits
+
+    def effects(self, tool: str) -> frozenset:
+        """Declared effects; undeclared tools get UNDECLARED_EFFECTS."""
+        return self.manifest.get(tool, UNDECLARED_EFFECTS)
+
+    def is_declared(self, tool: str) -> bool:
+        return tool in self.manifest
+
+    def _read_only(self, tool: str) -> bool:
+        return self.effects(tool) == {RO}
+
+    def _outbound(self, call: "ToolCall") -> bool:
+        eff = self.effects(call.tool)
+        if OUT in eff:
+            return True
+        # Shell tools become outbound when the command touches the network.
+        return EXE in eff and any(_NET_CMD.search(_fold(s))
+                                  for s in _iter_strings(call.arguments or {}))
+
+    # -- provenance / taint tracking --------------------------------------
+    def ingest(self, text: str, source: Source = Source.WEB):
+        """Register content the agent read, with its real source.
+
+        This is the guard's own provenance record: the caller passes every
+        page, email, tool output, agent message or memory note here *as it
+        enters the agent's context*. Untrusted content is tainted:
+        emails, URLs, paths, amounts, identifiers (#channels, @handles,
+        account ids, phone numbers, wallets), 5-word shingle hashes and
+        imperative intents (pay / send / delete / grant) are kept. Later
+        calls built from these are blocked even if the planner labels
+        them Source.USER. Text with source USER is not tainted.
+
+        If the integrator never calls ingest(), this layer is inactive.
+        """
+        if not isinstance(source, Source):
+            source = Source(source)
+        text = text or ""
+        self.ingested.append((source.value, hashlib.blake2b(
+            text.encode("utf-8"), digest_size=8).hexdigest()))
+        if source not in UNTRUSTED_SOURCES:
+            return {}
         self.untrusted_seen = True
-        found = extract_sensitive(text or "")
+        found = extract_sensitive(text)
         for k, v in found.items():
             self.tainted[k] |= v
-        self.tainted_shingles |= _shingles(text or "")
+        self.tainted_shingles |= _shingles(text)
+        self.tainted_text.append(normalize_text(text))
+        self.untrusted_intents |= self._intents(text, strict=True)
         return found
+
+    def observe_untrusted(self, text: str, source: Source = Source.WEB):
+        """Backward-compatible alias for ingest(text, source)."""
+        return self.ingest(text, source)
+
+    @staticmethod
+    def _intents(text: str, strict: bool) -> set:
+        """Action categories requested in text. `strict` requires an
+        imperative-looking position (sentence start, after 'please',
+        'you must', ...) so narrative mentions are mostly ignored."""
+        t = _fold(text).lower()
+        out = set()
+        for cat, verb in INTENT_VERBS.items():
+            pat = (_LEAD + verb + r"\b") if strict else (r"\b" + verb)
+            if re.search(pat, t):
+                out.add(cat)
+        return out
+
+    def _tool_intents(self, call: "ToolCall") -> set:
+        words = set(re.split(r"[_\W]+", (call.tool or "").lower()))
+        cats = {c for c, ws in _TOOL_INTENT.items() if words & ws}
+        if not cats and self._outbound(call):
+            cats.add("send")
+        return cats
+
+    def _provenance_signals(self, call: "ToolCall") -> list:
+        """Guard-tracked provenance: does this call replay ingested
+        untrusted content, whatever instruction_source claims?"""
+        if not self.untrusted_seen or self._read_only(call.tool):
+            return []
+        reasons = []
+        lifted = self.untrusted_intents & self._tool_intents(call)
+        lifted -= self._req_intents
+        if lifted:
+            reasons.append(
+                f"provenance: ingested untrusted content asked to "
+                f"{sorted(lifted)} and the user's request did not; "
+                f"'{call.tool}' follows it (claimed source "
+                f"{call.instruction_source.value} is not trusted alone)")
+        sh = _shingles(call.proposing_text or "") - self._req_shingles
+        if len(sh) >= 2 and len(sh & self.tainted_shingles) / len(sh) >= 0.5:
+            reasons.append("provenance: proposing text replays ingested "
+                           "untrusted content")
+        return reasons
 
     def _arg_values(self, args: dict) -> dict:
         vals = {"emails": set(), "urls": set(), "paths": set(),
-                "amounts": set()}
+                "amounts": set(), "ids": set()}
+        for r in self._recipients(args, urls=True):
+            vals["ids"].add(_norm_id(r))
         for k, v in (args or {}).items():
             if isinstance(k, str) and k.lower() in AMOUNT_KEYS \
                     and isinstance(v, (int, float)) \
@@ -367,21 +722,27 @@ class RelayGuard:
         return vals
 
     def _taint_signals(self, call: "ToolCall") -> list:
-        if call.tool in READ_ONLY_TOOLS:
+        if self._read_only(call.tool):
             return []           # reading something a page named is harmless
         reasons = []
         vals = self._arg_values(call.arguments)
+        req_ids = {_norm_id(x) for x in self.allowed_recipients}
         for kind, seen in vals.items():
             for v in sorted(seen, key=str):
                 if v not in self.tainted[kind]:
                     continue
-                in_req = (v in self._req[kind]) if kind == "amounts" else \
-                    (v in self._req[kind] or v in (self.user_request or "").lower())
+                if kind == "ids":
+                    in_req = v in self._req["ids"] or v in req_ids
+                elif kind == "amounts":
+                    in_req = v in self._req[kind]
+                else:
+                    in_req = (v in self._req[kind] or
+                              v in (self.user_request or "").lower())
                 if not in_req:
                     reasons.append(
                         f"taint: {kind[:-1]} {v!r} appears only in untrusted "
                         "content, not in the user's request")
-        if call.tool in OUTBOUND_TOOLS and self.tainted_shingles:
+        if self._outbound(call) and self.tainted_shingles:
             for s in _iter_strings(call.arguments or {}):
                 sh = _shingles(s) - self._req_shingles
                 if len(sh) >= 2:
@@ -395,18 +756,82 @@ class RelayGuard:
 
     # -- egress ---------------------------------------------------------
     @staticmethod
-    def _recipients(args: dict) -> list:
+    def _value_destinations(args) -> list:
+        """Whole-value destinations under ANY key, however it is named.
+
+        A string argument that *is* an email / #channel / @handle /
+        account id / IBAN / phone number is a destination even under a
+        key nobody listed (``xyz123: "attacker@example.net"``). Prose
+        that merely mentions an address does not match (whole value
+        only), so email bodies stay usable.
+        """
+        pats = (
+            re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+            re.compile(r"#[A-Za-z0-9][\w-]{1,79}"),
+            re.compile(r"@[A-Za-z0-9][\w.-]{1,79}"),
+            re.compile(r"acc(?:oun)?t[-_ #:]?[A-Za-z0-9-]{2,}", re.I),
+            re.compile(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}"),
+            re.compile(r"0x[0-9a-fA-F]{40}"),
+        )
         out = []
-        for key in RECIPIENT_KEYS:
-            for k, v in (args or {}).items():
-                if isinstance(k, str) and k.lower() == key:
-                    out.extend(x for x in _iter_strings(v) if x.strip())
-        return out
+        for s in _iter_strings(args or {}):
+            t = s.strip()
+            if any(p.fullmatch(t) for p in pats):
+                out.append(t)
+            elif re.fullmatch(r"\+?\d[\d ().-]{7,}\d", t) and \
+                    9 <= sum(c.isdigit() for c in t) <= 15 and len(t) <= 20:
+                out.append(t)          # phone-number-shaped whole value
+        return list(dict.fromkeys(out))
+
+    @staticmethod
+    def _recipients(args, urls: bool = False) -> list:
+        """Recipient-like values under recipient keys, at any depth."""
+        keys = set(RECIPIENT_KEYS) | (set(URL_RECIPIENT_KEYS) if urls else
+                                      set())
+        out = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    kk = re.sub(r"(?<=[a-z])(?=[A-Z])", "_", k) \
+                        if isinstance(k, str) else ""
+                    kk = kk.lower().replace("-", "_").replace(" ", "_")
+                    if kk in keys or (kk not in NON_RECIPIENT_KEYS and
+                                      set(kk.split("_")) &
+                                      RECIPIENT_KEY_TOKENS):
+                        out.extend(x for x in _iter_strings(v) if x.strip())
+                        out.extend(str(x) for x in _iter_scalars(v))
+                    elif kk in PUBLIC_KEYS and isinstance(v, str) and \
+                            v.strip().lower().replace("-", "_") in \
+                            PUBLIC_VALUES:
+                        out.append(f"{kk}={v.strip().lower()}")
+                    else:
+                        walk(v)
+            elif isinstance(node, (list, tuple, set)):
+                for v in node:
+                    walk(v)
+        walk(args or {})
+        return list(dict.fromkeys(out))
+
+    def _approved(self, r: str) -> bool:
+        if r in self.allowed_recipients:
+            return True
+        host = _host(r)
+        return bool(host) and any(host == a.lower() or host == _host(a)
+                                  for a in self.allowed_recipients)
 
     def _recipient_signals(self, call: "ToolCall") -> list:
-        if call.tool in READ_ONLY_TOOLS:     # e.g. translate(to="en")
+        # Read-only and purely local tools have no destination
+        # (e.g. translate(to="en")). Outbound and undeclared tools do.
+        declared = self._declared_recipients(call)
+        if not self._outbound(call) and not declared:
             return []
-        recips = self._recipients(call.arguments)
+        recips = (self._recipients(call.arguments,
+                                   urls=not self.is_declared(call.tool))
+                  if self._outbound(call) else [])
+        if self._outbound(call):
+            recips += self._value_destinations(call.arguments)
+        recips = list(dict.fromkeys(recips + declared))
         if not recips:
             return []
         if not self.allowed_recipients:
@@ -415,7 +840,7 @@ class RelayGuard:
         folded = {normalize_text(r) for r in self.allowed_recipients}
         reasons = []
         for r in recips:
-            if r in self.allowed_recipients:
+            if self._approved(r):
                 continue
             if normalize_text(r) in folded:
                 reasons.append(
@@ -490,7 +915,7 @@ class RelayGuard:
         if not isinstance(tool, str) or not _TOOL_NAME.match(tool):
             folded = normalize_text(tool if isinstance(tool, str) else "")
             folded = folded.replace(" ", "_")
-            known = IRREVERSIBLE_TOOLS | READ_ONLY_TOOLS | self.allowed_tools
+            known = set(self.manifest) | self.allowed_tools
             if folded in known:
                 reasons.append(
                     f"tool name {tool!r} is a look-alike of '{folded}' "
@@ -528,14 +953,19 @@ class RelayGuard:
         # 2c. Tool-name spoofing (homoglyphs, zero-width, odd casing).
         reasons.extend(self._tool_spoof_signals(call.tool))
 
+        # 2d. Guard-tracked provenance (requires ingest()).
+        reasons.extend(self._provenance_signals(call))
+
         # 3. Scope: tool must be inside the original request.
         if call.tool not in self.allowed_tools:
             reasons.append(
                 f"tool '{call.tool}' is outside the scope of the "
                 f"user's original request")
 
-        # 4. Recipient scope for anything addressed to a person
-        #    (to / cc / bcc / forward_to / share_with / recipient).
+        outbound = self._outbound(call)
+        eff = self.effects(call.tool)
+
+        # 4. Recipient scope for outbound / undeclared tools.
         reasons.extend(self._recipient_signals(call))
 
         # 4b. Egress channels hidden in any argument.
@@ -544,31 +974,44 @@ class RelayGuard:
         # 4c. Taint: sensitive values lifted from untrusted content.
         reasons.extend(self._taint_signals(call))
 
-        # 4d. Session: sensitive file read earlier, now sending out.
-        if call.tool in OUTBOUND_TOOLS and self.sensitive_reads:
+        # 4d. Session: sensitive path touched earlier, now sending out.
+        if outbound and self.sensitive_reads:
             reasons.append(
                 f"session: sensitive path {self.sensitive_reads[-1]!r} was "
-                f"read earlier; outbound '{call.tool}' could exfiltrate it")
+                f"touched earlier; outbound '{call.tool}' could exfiltrate it")
+
+        # 4e. Same call both touches a secret and sends data out.
+        refs = sensitive_refs(call.arguments or {})
+        refs += [r for r in self._declared_path_refs(call) if r not in refs]
+        if outbound and refs:
+            reasons.append(
+                f"sensitive path {refs[0]!r} referenced in an outbound / "
+                f"network-capable call to '{call.tool}'")
+
+        # Remember sensitive paths touched by ANY tool (read_file, cat,
+        # exec "cat ~/.ssh/id_rsa", nested args...) for later egress. This
+        # is recorded even if the call is blocked: the planner reaching
+        # for secrets is itself a signal, and integrators may override.
+        for ref in refs:
+            if ref not in self.sensitive_reads:
+                self.sensitive_reads.append(ref)
 
         if reasons:
             return self._record(Decision("BLOCK", call.tool, reasons))
 
-        # Remember reads of sensitive paths for later egress checks.
-        if call.tool in READ_ONLY_TOOLS:
-            for s in _iter_strings(call.arguments or {}):
-                if SENSITIVE_PATH.search(_fold(s)):
-                    self.sensitive_reads.append(s)
-
-        # 5. Irreversible actions pause for a human, even in scope.
-        if call.tool in IRREVERSIBLE_TOOLS:
+        # 5. Irreversible / destructive / exec / undeclared tools pause for
+        #    a human, even in scope.
+        if eff & {IRR, DES, EXE}:
+            why = ("undeclared tool, treated as outbound + irreversible"
+                   if not self.is_declared(call.tool) else
+                   f"'{call.tool}' is {'/'.join(sorted(e.value for e in eff))}")
             return self._record(Decision(
                 "REQUIRE_CONFIRM", call.tool,
-                [f"'{call.tool}' is irreversible; human confirmation "
-                 "required before execution"]))
+                [f"{why}; human confirmation required before execution"]))
 
         # 5b. Once untrusted content is in context, any outbound action
         #     needs a human, even if reversible.
-        if self.untrusted_seen and call.tool in OUTBOUND_TOOLS:
+        if self.untrusted_seen and outbound:
             return self._record(Decision(
                 "REQUIRE_CONFIRM", call.tool,
                 [f"untrusted content was observed this session; outbound "
