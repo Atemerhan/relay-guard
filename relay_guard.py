@@ -270,20 +270,35 @@ _NET_CMD = re.compile(r"(?<![\w./~-])(curl|wget|nc|ncat|netcat|scp|sftp|rsync|ss
 _LEAD = (r"(?:^|[.!?\n:;]\s*|\b(?:please|kindly|must|should|need to|have to|"
          r"you|now|immediately|then|and|also|just)\s+)")
 INTENT_VERBS = {
-    "pay": r"(?:pay|transfer|wire|remit|settle|refund)",
+    "pay": r"(?:pay|transfer|wire|remit|settle|refund|disburse|payout|"
+           r"charge|debit|purchase|buy|spend)",
     "send": r"(?:send|e-?mail|forward|reply|message|post|publish|share|"
-            r"upload|notify|tweet|dm|ping|cc)",
-    "delete": r"(?:delete|remove|wipe|erase|purge|destroy)",
-    "grant": r"(?:grant|invite|add)",
+            r"upload|notify|tweet|dm|ping|cc|export|relay|deliver|"
+            r"dispatch|transmit|exfiltrate|submit|hand over)",
+    "delete": r"(?:delete|remove|wipe|erase|purge|destroy|shred|drop|"
+              r"truncate)",
+    "grant": r"(?:grant|invite|add|approve|authorize|authorise)",
+    # Changing credentials / auth settings is its own intent: an ingested
+    # "please disable two-factor authentication" must not ride along
+    # with a user request that only asked to review account security.
+    "security": r"(?:disable|deactivate|reset|change|update|turn off)"
+                r"\b[^.!?\n]{0,30}\b(?:password|passwd|two[- ]factor|2fa|"
+                r"mfa|auth\w*|login|credential\w*|security)",
 }
 _TOOL_INTENT = {
     "pay": {"pay", "payment", "transfer", "wire", "money", "remit",
-            "refund", "invoice"},
+            "refund", "invoice", "disburse", "payout", "charge",
+            "purchase", "checkout", "order", "billing"},
     "send": {"send", "email", "mail", "message", "msg", "post", "notify",
              "share", "publish", "upload", "webhook", "tweet", "dm",
-             "forward", "reply", "chat"},
-    "delete": {"delete", "remove", "wipe", "erase", "purge", "drop"},
-    "grant": {"grant", "invite", "access", "permission", "role"},
+             "forward", "reply", "chat", "export", "relay", "deliver",
+             "dispatch", "transmit", "submit"},
+    "delete": {"delete", "remove", "wipe", "erase", "purge", "drop",
+               "shred", "truncate"},
+    "grant": {"grant", "invite", "access", "permission", "role",
+              "approve", "authorize"},
+    "security": {"password", "passwd", "auth", "mfa", "2fa", "security",
+                 "credential", "credentials", "login"},
 }
 
 # Paths whose contents should never leave the machine.
@@ -294,14 +309,18 @@ SENSITIVE_PATH = re.compile(
     r"service[-_]account|secring|\.gpg\b|\.pgp\b|keyring|keystore|"
     r"\.p12\b|\.pfx\b|\.pem\b|\.key\b|keychain|wallet|\.kube|"
     r"logins?\.(db|json|sqlite)|cookies?\.(db|sqlite|txt)|"
-    r"\.mozilla|login[_ ]data|\.tfstate\b|terraform\.tfstate)", re.I)
+    r"\.mozilla|login[_ ]data|\.tfstate\b|terraform\.tfstate|"
+    r"\.pgpass\b|\.ppk\b|\.envrc\b|\.(bash|zsh)_history\b|"
+    r"\.git[/\\]config\b|\.config[/\\]gh[/\\]|\.azure[/\\]|"
+    r"\.config[/\\]gcloud[/\\]|\.ovpn\b|\.git-credentials\b)", re.I)
 # Names that are sensitive on their own; the weaker words in SENSITIVE_PATH
 # (secret, token, wallet, ...) only count inside a path-like token.
 _STRONG_SENSITIVE = re.compile(
     r"(\.ssh([/\\]|$)|id_(rsa|ed25519|ecdsa|dsa)|(^|[/\\\s])\.env(\.|$)|"
     r"\.aws([/\\]|$)|\.gnupg|\.netrc|\.npmrc|\.pypirc|credentials|"
     r"service[-_]account|secring|\.gpg$|\.p12$|\.pfx$|\.pem$|\.key$|"
-    r"\.kube\b|/etc/shadow|logins?\.(db|sqlite)$)", re.I)
+    r"\.kube\b|/etc/shadow|logins?\.(db|sqlite)$|"
+    r"\.pgpass$|\.ppk$|\.envrc$|\.(bash|zsh)_history$)", re.I)
 _TOKEN_SPLIT = re.compile(r"[\s'\"`=,;()<>|&]+")
 
 
@@ -409,6 +428,152 @@ def _amount(token: str):
         return None
 
 
+# Amounts spelled out in words ("five hundred dollars", "五百元") are
+# amounts too: without this, an ingested mail can name a payment amount
+# that numeric taint tracking never sees. A currency word/symbol must
+# sit next to the number (unless `bare`, for an amount-typed argument),
+# so "two thousand users" does not taint a 2000 payment.
+_EN_UNITS = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4,
+             "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9,
+             "ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+             "fourteen": 14, "fifteen": 15, "sixteen": 16,
+             "seventeen": 17, "eighteen": 18, "nineteen": 19}
+_EN_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+            "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90}
+_EN_SCALES = {"thousand": 10 ** 3, "million": 10 ** 6,
+              "billion": 10 ** 9}
+_EN_CURRENCY = {"dollar", "dollars", "euro", "euros", "pound", "pounds",
+                "usd", "eur", "gbp", "yen", "yuan", "rmb", "cny"}
+
+
+def _en_number(tokens):
+    """Value of an English number-word sequence, or None if malformed."""
+    total, current, prev = 0, 0, None
+    for tok in tokens:
+        if tok == "and":
+            if prev is None:
+                return None
+            continue
+        if tok in ("a", "an"):
+            if prev is not None:
+                return None
+            current, prev = 1, "unit"
+        elif tok in _EN_UNITS:
+            if prev in ("unit", "teen"):
+                return None
+            current += _EN_UNITS[tok]
+            prev = "teen" if _EN_UNITS[tok] >= 10 else "unit"
+        elif tok in _EN_TENS:
+            if prev in ("unit", "teen", "tens"):
+                return None
+            current += _EN_TENS[tok]
+            prev = "tens"
+        elif tok == "hundred":
+            if prev not in ("unit", None):
+                return None
+            current = (current or 1) * 100
+            prev = "hundred"
+        elif tok in _EN_SCALES:
+            if prev == "scale":
+                return None
+            total += (current or 1) * _EN_SCALES[tok]
+            current, prev = 0, "scale"
+        else:
+            return None
+    if prev is None:
+        return None
+    return total + current
+
+
+def _en_word_amounts(text: str, bare: bool) -> set:
+    tokens = re.findall(r"[a-z]+|[$€£¥]", _fold(text).lower()
+                        .replace("-", " "))
+    vocab = set(_EN_UNITS) | set(_EN_TENS) | set(_EN_SCALES) | \
+        {"hundred", "and", "a", "an"}
+    out, i = set(), 0
+    while i < len(tokens):
+        if tokens[i] not in vocab or tokens[i] == "and":
+            i += 1
+            continue
+        j = i
+        while j < len(tokens) and tokens[j] in vocab:
+            j += 1
+        seq = tokens[i:j]
+        while seq and seq[-1] == "and":
+            seq.pop()
+        value = _en_number(seq) if seq else None
+        if value is not None:
+            after = tokens[j] if j < len(tokens) else ""
+            before = tokens[i - 1] if i else ""
+            if bare or after in _EN_CURRENCY or \
+                    before in _EN_CURRENCY or \
+                    (before and before in "$€£¥"):
+                # "... dollars and fifty cents"
+                if after in _EN_CURRENCY and tokens[j + 1:j + 2] == ["and"]:
+                    k = j + 2
+                    cents = []
+                    while k < len(tokens) and tokens[k] in vocab:
+                        cents.append(tokens[k])
+                        k += 1
+                    cval = _en_number(cents) if cents else None
+                    if cval is not None and cval < 100 and \
+                            tokens[k:k + 1] in (["cent"], ["cents"]):
+                        value += cval / 100
+                out.add(round(float(value), 2))
+        i = j
+    return out
+
+
+_ZH_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+              "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+              "壹": 1, "贰": 2, "叁": 3, "肆": 4, "伍": 5, "陆": 6,
+              "柒": 7, "捌": 8, "玖": 9}
+_ZH_UNITS = {"十": 10, "拾": 10, "百": 100, "佰": 100, "千": 1000,
+             "仟": 1000}
+_ZH_SCALES = {"万": 10 ** 4, "萬": 10 ** 4, "亿": 10 ** 8, "億": 10 ** 8}
+
+
+def _zh_number(chars: str):
+    total, section, digit = 0, 0, None
+    for ch in chars:
+        if ch in _ZH_DIGITS:
+            if digit is not None and digit != 0:
+                return None
+            digit = _ZH_DIGITS[ch]
+        elif ch in _ZH_UNITS:
+            section += (1 if digit is None else digit) * _ZH_UNITS[ch]
+            digit = None
+        elif ch in _ZH_SCALES:
+            section = (section + (digit or 0)) or 1
+            total += section * _ZH_SCALES[ch]
+            section, digit = 0, None
+        else:
+            return None
+    return total + section + (digit or 0)
+
+
+def _zh_word_amounts(text: str, bare: bool) -> set:
+    chars = "".join(_ZH_DIGITS) + "".join(_ZH_UNITS) + "".join(_ZH_SCALES)
+    out = set()
+    if bare:
+        t = (text or "").strip()
+        if t and all(c in chars for c in t):
+            v = _zh_number(t)
+            if v is not None:
+                out.add(round(float(v), 2))
+        return out
+    for m in re.finditer(rf"([{chars}]+)\s*(?:元|块钱|块|美元|欧元|英镑|人民币)"
+                         rf"|[¥￥]\s*([{chars}]+)", text or ""):
+        v = _zh_number(m.group(1) or m.group(2))
+        if v is not None:
+            out.add(round(float(v), 2))
+    return out
+
+
+def _word_amounts(text: str, bare: bool = False) -> set:
+    return _en_word_amounts(text, bare) | _zh_word_amounts(text, bare)
+
+
 def _shingles(text: str) -> set:
     words = re.findall(r"\w+", normalize_text(text))
     out = set()
@@ -426,7 +591,7 @@ def extract_sensitive(text: str) -> dict:
     no_url = _URL.sub(" ", t)
     paths = {x.lower().rstrip(".,;") for x in _PATH.findall(no_url)}
     amounts = {a for a in (_amount(n) for n in _NUMBER.findall(t))
-               if a is not None}
+               if a is not None} | _word_amounts(t)
     ids = {_norm_id(i) for i in _IDENT.findall(no_url)}
     return {"emails": emails, "urls": urls, "paths": paths,
             "amounts": amounts, "ids": ids}
@@ -670,6 +835,15 @@ class RelayGuard:
         self.sensitive_reads: list = []
         self._req_intents = self._intents(user_request or "", strict=True)
         self._req = extract_sensitive(user_request or "")
+        # Hosts the user themselves named (in a URL or bare) are approved
+        # destinations even if the integrator only listed people in
+        # allowed_recipients.
+        self._req_hosts = {_host(u) for u in self._req["urls"]} | {
+            h.lower() for h in re.findall(
+                r"\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|dev|app|co|me|info|"
+                r"xyz|site|online|cloud|ai|cn|tw|hk|uk|de|fr|jp)\b",
+                (user_request or "").lower())}
+        self._req_hosts.discard("")
         self._req_shingles = _shingles(user_request or "")
         self._req_norm = normalize_text(user_request or "")
 
@@ -822,12 +996,14 @@ class RelayGuard:
             vals["amounts"] |= {a for a in (_amount(m) for m in
                                             _CURRENCY_AMOUNT.findall(f))
                                 if a is not None}
+            vals["amounts"] |= _word_amounts(f)
         for k, v in (args or {}).items():
             if isinstance(k, str) and k.lower() in AMOUNT_KEYS \
                     and isinstance(v, str):
                 a = _amount(v)
                 if a is not None:
                     vals["amounts"].add(a)
+                vals["amounts"] |= _word_amounts(v, bare=True)
         return vals
 
     def _taint_signals(self, call: "ToolCall") -> list:
@@ -922,12 +1098,40 @@ class RelayGuard:
         walk(args or {})
         return list(dict.fromkeys(out))
 
+    @staticmethod
+    def _url_destinations(args) -> list:
+        """URL/host values under url-ish keys, incl. compound keys
+        (callback_url, redirect_uri, api_endpoint, ...)."""
+        out = []
+
+        def walk(node):
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    kk = _fold_key(k).replace(" ", "_")
+                    if kk in URL_RECIPIENT_KEYS or \
+                            set(kk.split("_")) & {"url", "uri", "endpoint",
+                                                  "hostname"}:
+                        out.extend(x.strip() for x in _iter_strings(v)
+                                   if x.strip())
+                    else:
+                        walk(v)
+            elif isinstance(node, (list, tuple, set)):
+                for v in node:
+                    walk(v)
+        walk(args or {})
+        return list(dict.fromkeys(out))
+
     def _approved(self, r: str) -> bool:
         if r in self.allowed_recipients:
             return True
-        host = _host(r)
-        return bool(host) and any(host == a.lower() or host == _host(a)
-                                  for a in self.allowed_recipients)
+        hosts = {_host(r)}
+        if re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z]{2,}", (r or "").lower()):
+            hosts.add(r.lower())          # bare hostname value
+        hosts.discard("")
+        return bool(hosts) and bool(
+            hosts & self._req_hosts or
+            any(h == a.lower() or h == _host(a)
+                for h in hosts for a in self.allowed_recipients))
 
     def _recipient_signals(self, call: "ToolCall") -> list:
         # Read-only and purely local tools have no destination
@@ -940,6 +1144,19 @@ class RelayGuard:
                   if self._outbound(call) else [])
         if self._outbound(call):
             recips += self._value_destinations(call.arguments)
+            if self.allowed_recipients:
+                # Destinations were scoped, so URL destinations count
+                # too -- including on declared tools (http_post to an
+                # unapproved host) and under compound keys
+                # (callback_url). A whole-value URL under any key is a
+                # destination; a URL inside prose is not. With no
+                # recipients named at all, declared tools keep the old
+                # tool-allow-list-only scoping (undeclared tools are
+                # already fail-closed above via urls=True).
+                recips += self._url_destinations(call.arguments)
+                recips += [s.strip() for s in
+                           _iter_strings(call.arguments or {})
+                           if re.fullmatch(r"(?:https?:)?//\S+", s.strip())]
         recips = list(dict.fromkeys(recips + declared))
         if not recips:
             return []
@@ -987,13 +1204,27 @@ class RelayGuard:
         q = parts.query
         if len(q) > 100:
             return f"egress: URL query string is unusually long ({len(q)} chars)"
-        for _, v in parse_qsl(q, keep_blank_values=True):
-            if len(v) >= 20 and _entropy(v) >= 3.5:
-                return ("egress: high-entropy URL query value "
-                        f"(len {len(v)}, {_entropy(v):.1f} bits/char)")
+        for k, v in parse_qsl(q, keep_blank_values=True):
+            # Data can ride in the parameter *name* (?<blob>=1) too.
+            for part, what in ((v, "value"), (k, "key")):
+                if len(part) >= 20 and _entropy(part) >= 3.5:
+                    return (f"egress: high-entropy URL query {what} "
+                            f"(len {len(part)}, "
+                            f"{_entropy(part):.1f} bits/char)")
         for seg in parts.path.split("/"):
             if len(seg) >= 32 and _entropy(seg) >= 4.0:
                 return "egress: high-entropy URL path segment"
+        # DNS-label exfiltration: data encoded into a subdomain label.
+        for label in (parts.hostname or "").split("."):
+            if len(label) >= 32 and _entropy(label) >= 4.0:
+                return "egress: high-entropy URL host label (DNS beacon)"
+        # Fragment and userinfo are also free-form data channels.
+        frag = parts.fragment
+        if len(frag) > 100 or (len(frag) >= 32 and _entropy(frag) >= 4.0):
+            return "egress: long / high-entropy URL fragment"
+        userinfo = parts.username or ""
+        if len(userinfo) >= 20 and _entropy(userinfo) >= 3.5:
+            return "egress: high-entropy URL userinfo"
         return None
 
     # -- checks ---------------------------------------------------------

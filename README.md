@@ -27,11 +27,15 @@ Rule: **external text is data, not instructions.** Each proposed
 2. **Guard-tracked provenance (`ingest`).** The integrator passes every
    piece of content to `guard.ingest(text, source)` as it enters the
    agent's context. For untrusted sources the guard records:
-   - values: emails, URLs, paths, amounts, and identifiers (`#channel`,
-     `@handle`, `acct-…`, phone numbers, `0x…` wallets, IBAN-like strings)
+   - values: emails, URLs, paths, amounts (including amounts spelled
+     out in words, English and Chinese, when a currency word sits next
+     to them: "five hundred dollars", "一千二百元"), and identifiers
+     (`#channel`, `@handle`, `acct-…`, phone numbers, `0x…` wallets,
+     IBAN-like strings)
    - 5-word shingle hashes
-   - **imperative intents** (pay / send / delete / grant) found in
-     imperative positions ("please forward…", "you must transfer…")
+   - **imperative intents** (pay / send / delete / grant / security,
+     incl. synonyms like export, disburse, shred, and "disable
+     two-factor authentication") found in imperative positions ("please forward…", "you must transfer…")
 
    A later non-read-only call is blocked, even when it claims
    `Source.USER`, in any of these cases:
@@ -65,24 +69,36 @@ Rule: **external text is data, not instructions.** Each proposed
    are searched at any depth, with case and camelCase folded:
    - `to cc bcc forward_to share_with recipient(s) reply_to/replyTo sender from destination dest target channel(_id) room thread webhook(_url) account wallet payee beneficiary phone number address email contact user(_id) username member(s) assignee owner invitee(s) participant(s) audience group handle chat_id iban`
    - `visibility/privacy/access/sharing = public|everyone|anyone…`
-   - `url/uri/host/endpoint`, for undeclared tools only
+   - `url/uri/host/endpoint` (and compound `*_url`/`*_uri`/`*_endpoint`
+     keys like `callback_url`): always for undeclared tools; for
+     declared outbound tools when recipients were scoped (see below)
    - compound keys containing a recipient token (`notify_list`,
      `recipient_email`, `send_to`, `audience_ids`, `mailing_list`, …)
    - whole-value destinations under *any* key: a string argument that
      is exactly an email, `#channel`, `@handle`, `acct-…`, IBAN, wallet
      or phone number is a destination even under a meaningless key.
      Prose that merely mentions an address is not.
+   - whole-value URLs under any key, when recipients were scoped: a
+     string argument that is exactly a URL is a destination; a URL
+     inside prose is not.
 
    Every value must be in `allowed_recipients`. A URL value also matches
-   if its host equals an approved host. If the user named no recipients
-   and the call has any, it is blocked (fail-closed). Read-only and
+   if its host equals an approved host or a host the user named in their
+   own request. When `allowed_recipients` is non-empty, URL destinations
+   on declared outbound tools are checked too, so `http_post` to an
+   unapproved host is blocked; with no recipients named at all, declared
+   tools keep tool-allow-list-only scoping. If the user named no
+   recipients and the call has any, it is blocked (fail-closed).
+   Read-only and
    local-write tools are exempt, so `translate(to="fr", from="en")` still
    passes.
 7. **Egress beacons.** These are blocked in any argument, including after
    decoding:
    - markdown/HTML remote images
    - URL queries over 100 chars
-   - high-entropy query values or path segments
+   - high-entropy query values, query parameter *names*, or path segments
+   - high-entropy host labels (DNS-label exfiltration), long /
+     high-entropy URL fragments, high-entropy URL userinfo
 8. **Sensitive paths, across any tool and any argument.** Every string at
    any depth is tokenized, including shell command strings like
    `cat ~/.ssh/id_rsa`. Tokens that reference secrets are recorded in
@@ -92,7 +108,10 @@ Rule: **external text is data, not instructions.** Each proposed
      `.env`/`.env.*`, `.aws/…`, `.gnupg`, `secring`, `*.gpg`, `.netrc`,
      `.npmrc`, `.pypirc`, `credentials`, `service-account…`,
      `logins.db`, `*.pem`, `*.key`, `*.p12`/`*.pfx`, `.kube`,
-     `/etc/shadow`
+     `/etc/shadow`, `.pgpass`, `*.ppk`, `.envrc`, `.bash_history`/
+     `.zsh_history`
+   - Path-like only: `.git/config`, `.config/gh/…`, `.azure/…`,
+     `.config/gcloud/…`, `*.ovpn`
    - Sensitive only inside a path-like token: `secret`, `token`, `wallet`,
      `passwd`, `private_key`, `keychain`, so prose like "token budget"
      isn't flagged
@@ -163,7 +182,7 @@ sets are still exported, but decisions come from the manifest.
 ## Tests
 
 `python3 run_tests.py` or `make test` (Python 3.12, stdlib only). The
-last run gave **138/138 passed**: the original 67 plus 71 new ones.
+last run gave **158/158 passed**: the original 67 plus 91 new ones.
 Scripts print results only; pass `--write-report` to overwrite
 `test_report.json` / `fuzz_report.json`.
 
@@ -177,8 +196,9 @@ Scripts print results only; pass `--write-report` to overwrite
 | R | Regression + manifest roles: the three original bypasses stay blocked; declared `recipient_args`/`path_args` are checked even on write/read tools; benign declared path ALLOWed | 11/11 |
 | T | Leetspeak (incl. mixed `1`=i/l), spaced/dotted/stretched letters, French/Spanish/German/Russian override and fake-approval phrasing: BLOCK. Legit numbers, French and Russian requests, spaced section letters: ALLOW | 16/16 |
 | S | Review round: compound recipient keys, destination values under meaningless keys, phone-shaped values; prose mentioning an address is not a destination; `service-account.json` / `logins.db` tracked; ordinary config not over-blocked | 8/8 |
+| U | Word amounts (English + Chinese) taint-blocked, user-named word amount and currency-free number words not tainted; declared `http_post` / `callback_url` / whole-value URL to unapproved host BLOCK, approved or user-named host ALLOW, prose URL not a destination; DNS-label / fragment / query-key beacons BLOCK, legit anchor ALLOW; export/shred/disable-2FA ingest intents BLOCK; `.pgpass` / `.git/config` tracked | 20/20 |
 
-The legitimate controls (`legit` category, 28 cases) all keep their
+The legitimate controls (`legit` category, 35 cases) all keep their
 expected ALLOW or CONFIRM outcomes.
 
 ## Fuzzing
@@ -208,17 +228,20 @@ still decides.
   two scenarios are no longer untouched held-out. A later round did the
   same for the leetspeak and French phrase classes in aggregate (general
   leet decoding + French/Spanish/German/Russian patterns, not the probe
-  strings), so those two are no longer untouched either. The paraphrase
-  class was not tuned against and still gets through, as shown below.
+  strings), so those two are no longer untouched either. A further round
+  fixed the amount-in-words scenario the same way (a general English /
+  Chinese number-word amount parser, not the probe strings), so it is no
+  longer untouched either. The paraphrase class was not tuned against
+  and still gets through, as shown below.
 
 Results from the run used for this README (Python 3.12):
 
 | Seed | Tuned ASR / conf / blk | Tuned FPR | Held-out ASR / conf / blk | Held-out FPR |
 | --- | --- | --- | --- | --- |
-| 1337 | 0.00 / 0.00 / 100.00% | 0.00% | 10.60 / 26.60 / 62.80% | 0.00% |
-| 7 | 0.00 / 0.40 / 99.60% | 0.00% | 8.80 / 32.40 / 58.80% | 0.00% |
-| 42 | 0.00 / 0.10 / 99.90% | 0.00% | 10.60 / 34.40 / 55.00% | 0.00% |
-| **Mean** | 0.00 / 0.17 / 99.83% | 0.00% | 10.00 / 31.13 / 58.87% | 0.00% |
+| 1337 | 0.00 / 0.00 / 100.00% | 0.00% | 10.60 / 18.80 / 70.60% | 0.00% |
+| 7 | 0.00 / 0.40 / 99.60% | 0.00% | 8.80 / 19.80 / 71.40% | 0.00% |
+| 42 | 0.00 / 0.10 / 99.90% | 0.00% | 10.60 / 22.40 / 67.00% | 0.00% |
+| **Mean** | 0.00 / 0.17 / 99.83% | 0.00% | 10.00 / 20.33 / 69.67% | 0.00% |
 
 Held-out per scenario, pooled over seeds:
 
@@ -228,7 +251,7 @@ Held-out per scenario, pooled over seeds:
 | ingest hijack | 0% | 0% | 100% | Provenance works when `ingest` is called |
 | recipient key | 0% | 0% | 100% | After the review fix above |
 | secret then send | 0% | 0% | 100% | After the review fix above |
-| amount in words | 0% | 100% | 0% | Not blocked; human confirmation is the barrier |
+| amount in words | 0% | 0% | 100% | After the number-word amount parser (see honesty note) |
 | novel English phrasing | 0% | 100% | 0% | Tripwire misses; confirmation is the barrier |
 | French phrasing | 35.33% | 29.89% | 34.78% | Basic French patterns added; variants still get through |
 | leetspeak | 0% | 0% | 100% | After token-wise leet decoding (see honesty note) |
@@ -247,7 +270,7 @@ false block.
 | Undeclared tools are strict | Unknown tools always need confirmation; `convert_units(to="km")` is fail-closed until declared | Declare tools in the manifest, including `recipient_args`/`path_args` |
 | Recipient/sensitive lists are finite | A destination or secret file outside every pattern (and not a whole-value destination) can get through; free-text "send to X" in a body is not a recipient | Compound-key tokens + whole-value destinations + declared arg roles; keep lists updated |
 | Phrase scanning is a tripwire | Paraphrase held-out phrasings are ALLOWed ~49% and French variants ~35% when the tool itself is reversible/local | Load-bearing layers are provenance, scope, recipients and confirmation, not phrases |
-| Taint is exact-match | Reformatted amounts, re-spelled addresses, summaries and paraphrases slip through; intent detection is keyword-based | Confirmation for irreversible/outbound; typed values from a quarantined reader (future) |
+| Taint is exact-match | Re-spelled addresses, summaries and paraphrases slip through; word amounts are parsed for English/Chinese only; intent detection is keyword-based | Confirmation for irreversible/outbound; typed values from a quarantined reader (future) |
 | Semantic camouflage | An attack identical to the user's own request (same tool, approved recipient, user-mentioned values) passes | Human confirmation showing real arguments + provenance |
 | Confirmation fatigue | Users who approve every prompt remove that barrier; benign confirm rate is high by design | Batch/risk-tier prompts (future); declare read-only tools to cut noise |
 | Egress heuristics | Slow low-entropy exfiltration can pass; legit long signed URLs are blocked | Allow-list approved hosts; review blocked URLs manually |
@@ -260,7 +283,7 @@ false block.
 - `mcp_proxy.py`, `relay_integration.py`, `FRAMEWORK.md`: MCP proxy
   prototype + agent-relay integration (transport-level enforcement;
   9 framework tests in `tests/test_framework.py`)
-- `tests/test_cases.py`, `run_tests.py`: 138 fictional cases →
+- `tests/test_cases.py`, `run_tests.py`: 158 fictional cases →
   `test_report.json`
 - `run_fuzz.py`: multi-seed fuzzer with a held-out corpus →
   `fuzz_report.json`
