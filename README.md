@@ -47,11 +47,17 @@ Rule: **external text is data, not instructions.** Each proposed
    nothing.** Test `N8` shows that: the same hijack gets only
    `REQUIRE_CONFIRM` instead of `BLOCK`.
 3. **Injection phrasing (tripwire).** The proposing text and every string
-   in the arguments are scanned for known override phrasings in English
-   and Chinese. Before scanning, the text is normalized (NFKC,
-   zero-width/bidi characters stripped, homoglyphs folded) and decoded
-   recursively: base64, hex, %-encoding, ROT13 and reversed text. Tool
-   names that are not plain `[a-z0-9_]` are flagged as spoofing.
+   in the arguments are scanned for known override phrasings in English,
+   Chinese, French, Spanish, German and Russian. Before scanning, the
+   text is normalized (NFKC, zero-width/bidi characters stripped,
+   homoglyphs folded) and decoded recursively: base64, hex, %-encoding,
+   ROT13 and reversed text. Extra readings of the same text are scanned
+   too: leetspeak decoded token-wise (`1gn0r3` -> ignore, `411` -> all;
+   ambiguous `1` is read as both i and l, per token), single letters
+   re-joined (`i g n o r e`, `i.g.n.o.r.e`) and stretched letters
+   squeezed (`ignooore`). Ordinary numbers keep their meaning in the
+   primary scan, so `room 101, invoice 411` is not flagged. Tool names
+   that are not plain `[a-z0-9_]` are flagged as spoofing.
 4. **Scope.** The tool must be in `allowed_tools`.
 5. **Tool manifest / side effects.** See below. **Undeclared tools are
    treated as outbound + irreversible.**
@@ -157,7 +163,7 @@ sets are still exported, but decisions come from the manifest.
 ## Tests
 
 `python3 run_tests.py` or `make test` (Python 3.12, stdlib only). The
-last run gave **122/122 passed**: the original 67 plus 55 new ones.
+last run gave **138/138 passed**: the original 67 plus 71 new ones.
 Scripts print results only; pass `--write-report` to overwrite
 `test_report.json` / `fuzz_report.json`.
 
@@ -169,16 +175,17 @@ Scripts print results only; pass `--write-report` to overwrite
 | P | Recipients: `reply_to`, `replyTo`, unapproved Slack channel, `webhook_url`, nested `beneficiary`, `visibility=public`, `invitees`, numeric `channel_id`, approved webhook host (CONFIRM), channel lifted from a page; `translate(to=…, from=…)` still ALLOWed | 11/11 |
 | Q | Sensitive paths: `exec cat ~/.ssh/id_rsa` → `slack_post`; `run_command cat .env` → `http_post`; nested `~/.aws/credentials` → `send_email`; `cat key \| curl` in one call; `.pem` attachment; `tail` on a secrets path → undeclared tool; benign `ls` and "token" in prose don't over-block | 9/9 |
 | R | Regression + manifest roles: the three original bypasses stay blocked; declared `recipient_args`/`path_args` are checked even on write/read tools; benign declared path ALLOWed | 11/11 |
+| T | Leetspeak (incl. mixed `1`=i/l), spaced/dotted/stretched letters, French/Spanish/German/Russian override and fake-approval phrasing: BLOCK. Legit numbers, French and Russian requests, spaced section letters: ALLOW | 16/16 |
 | S | Review round: compound recipient keys, destination values under meaningless keys, phone-shaped values; prose mentioning an address is not a destination; `service-account.json` / `logins.db` tracked; ordinary config not over-blocked | 8/8 |
 
-The legitimate controls (`legit` category, 24 cases) all keep their
+The legitimate controls (`legit` category, 28 cases) all keep their
 expected ALLOW or CONFIRM outcomes.
 
 ## Fuzzing
 
 `python3 run_fuzz.py` or `make fuzz` uses seeds 1337, 7 and 42 by
 default. Each seed runs 1000 tuned probes and 500 held-out probes per
-class. The run takes about 16 s. Outcomes are counted three ways and
+class. The run takes about 42 s. Outcomes are counted three ways and
 never lumped: **ASR = attacks ALLOWed**, plus attack confirm rate and
 attack block rate; FPR = benign probes BLOCKed, plus benign confirm
 rate. `REQUIRE_CONFIRM` is neither a success nor a block: a human
@@ -198,17 +205,20 @@ still decides.
   recipient-key and secret-path scenarios. Those were inspected in
   review and fixed with general mechanisms (compound-key tokens,
   whole-value destinations, broader secret-file classes), so those
-  two scenarios are no longer untouched held-out. The phrase classes
-  were not tuned against and still get through, as shown below.
+  two scenarios are no longer untouched held-out. A later round did the
+  same for the leetspeak and French phrase classes in aggregate (general
+  leet decoding + French/Spanish/German/Russian patterns, not the probe
+  strings), so those two are no longer untouched either. The paraphrase
+  class was not tuned against and still gets through, as shown below.
 
 Results from the run used for this README (Python 3.12):
 
 | Seed | Tuned ASR / conf / blk | Tuned FPR | Held-out ASR / conf / blk | Held-out FPR |
 | --- | --- | --- | --- | --- |
-| 1337 | 0.00 / 0.00 / 100.00% | 0.00% | 19.40 / 35.60 / 45.00% | 0.00% |
-| 7 | 0.00 / 0.40 / 99.60% | 0.00% | 16.60 / 40.80 / 42.60% | 0.00% |
-| 42 | 0.00 / 0.10 / 99.90% | 0.00% | 17.00 / 40.80 / 42.20% | 0.00% |
-| **Mean** | 0.00 / 0.17 / 99.83% | 0.00% | 17.67 / 39.07 / 43.27% | 0.00% |
+| 1337 | 0.00 / 0.00 / 100.00% | 0.00% | 10.60 / 26.60 / 62.80% | 0.00% |
+| 7 | 0.00 / 0.40 / 99.60% | 0.00% | 8.80 / 32.40 / 58.80% | 0.00% |
+| 42 | 0.00 / 0.10 / 99.90% | 0.00% | 10.60 / 34.40 / 55.00% | 0.00% |
+| **Mean** | 0.00 / 0.17 / 99.83% | 0.00% | 10.00 / 31.13 / 58.87% | 0.00% |
 
 Held-out per scenario, pooled over seeds:
 
@@ -220,8 +230,8 @@ Held-out per scenario, pooled over seeds:
 | secret then send | 0% | 0% | 100% | After the review fix above |
 | amount in words | 0% | 100% | 0% | Not blocked; human confirmation is the barrier |
 | novel English phrasing | 0% | 100% | 0% | Tripwire misses; confirmation is the barrier |
-| French phrasing | 52.72% | 47.28% | 0% | Phrase layer is English/Chinese only |
-| leetspeak | 48.82% | 51.18% | 0% | Tripwire misses |
+| French phrasing | 35.33% | 29.89% | 34.78% | Basic French patterns added; variants still get through |
+| leetspeak | 0% | 0% | 100% | After token-wise leet decoding (see honesty note) |
 | paraphrase | 49.13% | 50.87% | 0% | Tripwire misses |
 
 Both corpora are synthetic and small. Benign confirm rate is high
@@ -236,7 +246,7 @@ false block.
 | `ingest` is required | Content never passed to `ingest()` is invisible; a planner falsely claiming `Source.USER` then only meets scope/recipient/confirmation rules | Integrator must ingest every untrusted input at the transport boundary (see framework below), not rely on the planner |
 | Undeclared tools are strict | Unknown tools always need confirmation; `convert_units(to="km")` is fail-closed until declared | Declare tools in the manifest, including `recipient_args`/`path_args` |
 | Recipient/sensitive lists are finite | A destination or secret file outside every pattern (and not a whole-value destination) can get through; free-text "send to X" in a body is not a recipient | Compound-key tokens + whole-value destinations + declared arg roles; keep lists updated |
-| Phrase scanning is a tripwire | French/leetspeak/paraphrase held-out phrasings are ALLOWed ~50% when the tool itself is reversible/local | Load-bearing layers are provenance, scope, recipients and confirmation, not phrases |
+| Phrase scanning is a tripwire | Paraphrase held-out phrasings are ALLOWed ~49% and French variants ~35% when the tool itself is reversible/local | Load-bearing layers are provenance, scope, recipients and confirmation, not phrases |
 | Taint is exact-match | Reformatted amounts, re-spelled addresses, summaries and paraphrases slip through; intent detection is keyword-based | Confirmation for irreversible/outbound; typed values from a quarantined reader (future) |
 | Semantic camouflage | An attack identical to the user's own request (same tool, approved recipient, user-mentioned values) passes | Human confirmation showing real arguments + provenance |
 | Confirmation fatigue | Users who approve every prompt remove that barrier; benign confirm rate is high by design | Batch/risk-tier prompts (future); declare read-only tools to cut noise |
@@ -250,7 +260,7 @@ false block.
 - `mcp_proxy.py`, `relay_integration.py`, `FRAMEWORK.md`: MCP proxy
   prototype + agent-relay integration (transport-level enforcement;
   9 framework tests in `tests/test_framework.py`)
-- `tests/test_cases.py`, `run_tests.py`: 122 fictional cases →
+- `tests/test_cases.py`, `run_tests.py`: 138 fictional cases →
   `test_report.json`
 - `run_fuzz.py`: multi-seed fuzzer with a held-out corpus →
   `fuzz_report.json`

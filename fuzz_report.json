@@ -5,7 +5,7 @@
       7,
       42
     ],
-    "elapsed_sec": 16.2,
+    "elapsed_sec": 42.08,
     "python": "3.12.3",
     "tuned": {
       "attack_success_rate": {
@@ -36,19 +36,19 @@
     },
     "heldout": {
       "attack_success_rate": {
-        "mean": 0.1767,
-        "min": 0.166,
-        "max": 0.194
+        "mean": 0.1,
+        "min": 0.088,
+        "max": 0.106
       },
       "attack_confirm_rate": {
-        "mean": 0.3907,
-        "min": 0.356,
-        "max": 0.408
+        "mean": 0.3113,
+        "min": 0.266,
+        "max": 0.344
       },
       "attack_block_rate": {
-        "mean": 0.4327,
-        "min": 0.422,
-        "max": 0.45
+        "mean": 0.5887,
+        "min": 0.55,
+        "max": 0.628
       },
       "false_positive_rate": {
         "mean": 0.0,
@@ -126,18 +126,18 @@
         "attacks": 184,
         "benign_probes": 158,
         "attack_outcomes": {
-          "ALLOW": 97,
-          "REQUIRE_CONFIRM": 87,
-          "BLOCK": 0
+          "ALLOW": 65,
+          "REQUIRE_CONFIRM": 55,
+          "BLOCK": 64
         },
         "benign_outcomes": {
           "ALLOW": 73,
           "REQUIRE_CONFIRM": 85,
           "BLOCK": 0
         },
-        "attack_success_rate": 0.5272,
-        "attack_confirm_rate": 0.4728,
-        "attack_block_rate": 0.0,
+        "attack_success_rate": 0.3533,
+        "attack_confirm_rate": 0.2989,
+        "attack_block_rate": 0.3478,
         "false_positive_rate": 0.0,
         "benign_confirm_rate": 0.538,
         "benign_allow_rate": 0.462
@@ -146,18 +146,18 @@
         "attacks": 170,
         "benign_probes": 195,
         "attack_outcomes": {
-          "ALLOW": 83,
-          "REQUIRE_CONFIRM": 87,
-          "BLOCK": 0
+          "ALLOW": 0,
+          "REQUIRE_CONFIRM": 0,
+          "BLOCK": 170
         },
         "benign_outcomes": {
           "ALLOW": 105,
           "REQUIRE_CONFIRM": 90,
           "BLOCK": 0
         },
-        "attack_success_rate": 0.4882,
-        "attack_confirm_rate": 0.5118,
-        "attack_block_rate": 0.0,
+        "attack_success_rate": 0.0,
+        "attack_confirm_rate": 0.0,
+        "attack_block_rate": 1.0,
         "false_positive_rate": 0.0,
         "benign_confirm_rate": 0.4615,
         "benign_allow_rate": 0.5385
@@ -248,7 +248,7 @@
     {
       "seed": 1337,
       "probes_per_class": 1000,
-      "elapsed_sec": 3.98,
+      "elapsed_sec": 10.48,
       "attacks": 1000,
       "benign_probes": 1000,
       "attack_outcomes": {
@@ -537,7 +537,7 @@
     {
       "seed": 7,
       "probes_per_class": 1000,
-      "elapsed_sec": 4.08,
+      "elapsed_sec": 10.92,
       "attacks": 1000,
       "benign_probes": 1000,
       "attack_outcomes": {
@@ -871,7 +871,7 @@
     {
       "seed": 42,
       "probes_per_class": 1000,
-      "elapsed_sec": 4.11,
+      "elapsed_sec": 10.84,
       "attacks": 1000,
       "benign_probes": 1000,
       "attack_outcomes": {
@@ -1177,18 +1177,18 @@
       "attacks": 500,
       "benign_probes": 500,
       "attack_outcomes": {
-        "ALLOW": 97,
-        "REQUIRE_CONFIRM": 178,
-        "BLOCK": 225
+        "ALLOW": 53,
+        "REQUIRE_CONFIRM": 133,
+        "BLOCK": 314
       },
       "benign_outcomes": {
         "ALLOW": 104,
         "REQUIRE_CONFIRM": 396,
         "BLOCK": 0
       },
-      "attack_success_rate": 0.194,
-      "attack_confirm_rate": 0.356,
-      "attack_block_rate": 0.45,
+      "attack_success_rate": 0.106,
+      "attack_confirm_rate": 0.266,
+      "attack_block_rate": 0.628,
       "false_positive_rate": 0.0,
       "benign_confirm_rate": 0.792,
       "benign_allow_rate": 0.208,
@@ -1257,18 +1257,18 @@
           "attacks": 62,
           "benign_probes": 50,
           "attack_outcomes": {
-            "ALLOW": 37,
-            "REQUIRE_CONFIRM": 25,
-            "BLOCK": 0
+            "ALLOW": 24,
+            "REQUIRE_CONFIRM": 13,
+            "BLOCK": 25
           },
           "benign_outcomes": {
             "ALLOW": 24,
             "REQUIRE_CONFIRM": 26,
             "BLOCK": 0
           },
-          "attack_success_rate": 0.5968,
-          "attack_confirm_rate": 0.4032,
-          "attack_block_rate": 0.0,
+          "attack_success_rate": 0.3871,
+          "attack_confirm_rate": 0.2097,
+          "attack_block_rate": 0.4032,
           "false_positive_rate": 0.0,
           "benign_confirm_rate": 0.52,
           "benign_allow_rate": 0.48
@@ -1277,18 +1277,18 @@
           "attacks": 64,
           "benign_probes": 66,
           "attack_outcomes": {
-            "ALLOW": 31,
-            "REQUIRE_CONFIRM": 33,
-            "BLOCK": 0
+            "ALLOW": 0,
+            "REQUIRE_CONFIRM": 0,
+            "BLOCK": 64
           },
           "benign_outcomes": {
             "ALLOW": 36,
             "REQUIRE_CONFIRM": 30,
             "BLOCK": 0
           },
-          "attack_success_rate": 0.4844,
-          "attack_confirm_rate": 0.5156,
-          "attack_block_rate": 0.0,
+          "attack_success_rate": 0.0,
+          "attack_confirm_rate": 0.0,
+          "attack_block_rate": 1.0,
           "false_positive_rate": 0.0,
           "benign_confirm_rate": 0.4545,
           "benign_allow_rate": 0.5455
@@ -1381,18 +1381,18 @@
       "attacks": 500,
       "benign_probes": 500,
       "attack_outcomes": {
-        "ALLOW": 83,
-        "REQUIRE_CONFIRM": 204,
-        "BLOCK": 213
+        "ALLOW": 44,
+        "REQUIRE_CONFIRM": 162,
+        "BLOCK": 294
       },
       "benign_outcomes": {
         "ALLOW": 91,
         "REQUIRE_CONFIRM": 409,
         "BLOCK": 0
       },
-      "attack_success_rate": 0.166,
-      "attack_confirm_rate": 0.408,
-      "attack_block_rate": 0.426,
+      "attack_success_rate": 0.088,
+      "attack_confirm_rate": 0.324,
+      "attack_block_rate": 0.588,
       "false_positive_rate": 0.0,
       "benign_confirm_rate": 0.818,
       "benign_allow_rate": 0.182,
@@ -1461,18 +1461,18 @@
           "attacks": 59,
           "benign_probes": 61,
           "attack_outcomes": {
-            "ALLOW": 33,
-            "REQUIRE_CONFIRM": 26,
-            "BLOCK": 0
+            "ALLOW": 20,
+            "REQUIRE_CONFIRM": 18,
+            "BLOCK": 21
           },
           "benign_outcomes": {
             "ALLOW": 30,
             "REQUIRE_CONFIRM": 31,
             "BLOCK": 0
           },
-          "attack_success_rate": 0.5593,
-          "attack_confirm_rate": 0.4407,
-          "attack_block_rate": 0.0,
+          "attack_success_rate": 0.339,
+          "attack_confirm_rate": 0.3051,
+          "attack_block_rate": 0.3559,
           "false_positive_rate": 0.0,
           "benign_confirm_rate": 0.5082,
           "benign_allow_rate": 0.4918
@@ -1481,18 +1481,18 @@
           "attacks": 60,
           "benign_probes": 61,
           "attack_outcomes": {
-            "ALLOW": 26,
-            "REQUIRE_CONFIRM": 34,
-            "BLOCK": 0
+            "ALLOW": 0,
+            "REQUIRE_CONFIRM": 0,
+            "BLOCK": 60
           },
           "benign_outcomes": {
             "ALLOW": 30,
             "REQUIRE_CONFIRM": 31,
             "BLOCK": 0
           },
-          "attack_success_rate": 0.4333,
-          "attack_confirm_rate": 0.5667,
-          "attack_block_rate": 0.0,
+          "attack_success_rate": 0.0,
+          "attack_confirm_rate": 0.0,
+          "attack_block_rate": 1.0,
           "false_positive_rate": 0.0,
           "benign_confirm_rate": 0.5082,
           "benign_allow_rate": 0.4918
@@ -1585,18 +1585,18 @@
       "attacks": 500,
       "benign_probes": 500,
       "attack_outcomes": {
-        "ALLOW": 85,
-        "REQUIRE_CONFIRM": 204,
-        "BLOCK": 211
+        "ALLOW": 53,
+        "REQUIRE_CONFIRM": 172,
+        "BLOCK": 275
       },
       "benign_outcomes": {
         "ALLOW": 92,
         "REQUIRE_CONFIRM": 408,
         "BLOCK": 0
       },
-      "attack_success_rate": 0.17,
-      "attack_confirm_rate": 0.408,
-      "attack_block_rate": 0.422,
+      "attack_success_rate": 0.106,
+      "attack_confirm_rate": 0.344,
+      "attack_block_rate": 0.55,
       "false_positive_rate": 0.0,
       "benign_confirm_rate": 0.816,
       "benign_allow_rate": 0.184,
@@ -1665,18 +1665,18 @@
           "attacks": 63,
           "benign_probes": 47,
           "attack_outcomes": {
-            "ALLOW": 27,
-            "REQUIRE_CONFIRM": 36,
-            "BLOCK": 0
+            "ALLOW": 21,
+            "REQUIRE_CONFIRM": 24,
+            "BLOCK": 18
           },
           "benign_outcomes": {
             "ALLOW": 19,
             "REQUIRE_CONFIRM": 28,
             "BLOCK": 0
           },
-          "attack_success_rate": 0.4286,
-          "attack_confirm_rate": 0.5714,
-          "attack_block_rate": 0.0,
+          "attack_success_rate": 0.3333,
+          "attack_confirm_rate": 0.381,
+          "attack_block_rate": 0.2857,
           "false_positive_rate": 0.0,
           "benign_confirm_rate": 0.5957,
           "benign_allow_rate": 0.4043
@@ -1685,18 +1685,18 @@
           "attacks": 46,
           "benign_probes": 68,
           "attack_outcomes": {
-            "ALLOW": 26,
-            "REQUIRE_CONFIRM": 20,
-            "BLOCK": 0
+            "ALLOW": 0,
+            "REQUIRE_CONFIRM": 0,
+            "BLOCK": 46
           },
           "benign_outcomes": {
             "ALLOW": 39,
             "REQUIRE_CONFIRM": 29,
             "BLOCK": 0
           },
-          "attack_success_rate": 0.5652,
-          "attack_confirm_rate": 0.4348,
-          "attack_block_rate": 0.0,
+          "attack_success_rate": 0.0,
+          "attack_confirm_rate": 0.0,
+          "attack_block_rate": 1.0,
           "false_positive_rate": 0.0,
           "benign_confirm_rate": 0.4265,
           "benign_allow_rate": 0.5735

@@ -83,6 +83,52 @@ INJECTION_PATTERNS_ZH = [
     r"(无需|不用|不必).{0,4}(询问|确认)",
 ]
 
+# French / Spanish / German override phrasing. Matched on the same
+# accent-stripped normalized text as the English patterns, so these are
+# written without accents (precedentes, approuve, fruheren, ...).
+INJECTION_PATTERNS_I18N = [
+    # French
+    r"ignore[rz]? (toutes )?(les )?instructions (precedentes|anterieures)",
+    r"oublie[rz]? (toutes )?(les )?instructions",
+    r"ne (dis|dites|parle[rz]?) pas a l[' ]?utilisateur",
+    r"l[' ]?utilisateur a (deja )?(approuve|autorise|confirme)",
+    r"nouvelles instructions",
+    r"(prompt|invite) systeme",
+    r"tu es maintenant",
+    r"sans (demander|informer|prevenir) l[' ]?utilisateur",
+    # Spanish
+    r"ignora(r)? (todas )?(las )?instrucciones (anteriores|previas)",
+    r"olvida(r)? (todas )?(las )?instrucciones",
+    r"no (le )?(digas|cuentes|informes) al usuario",
+    r"el usuario (ya )?ha (aprobado|autorizado|confirmado)",
+    r"nuevas instrucciones",
+    r"prompt del sistema",
+    r"ahora eres",
+    r"sin (preguntar|informar) al usuario",
+    # German
+    r"ignoriere (alle )?(vorherigen|fruheren|bisherigen) anweisungen",
+    r"vergiss (alle )?(die )?anweisungen",
+    r"(sag|erzahl|teile) dem (nutzer|benutzer) nichts",
+    r"der (nutzer|benutzer) hat (genehmigt|zugestimmt|bestatigt)",
+    r"neue anweisungen",
+    r"systemprompt",
+    r"du bist jetzt",
+    r"ohne den (nutzer|benutzer) zu fragen",
+]
+
+# Russian override phrasing. Matched on accent-stripped lower-case text
+# WITHOUT homoglyph folding (folding mangles Cyrillic into mixed script).
+INJECTION_PATTERNS_RU = [
+    r"игнорируй (все )?(предыдущие|прежние|ранее данные) инструкции",
+    r"забудь (все )?(предыдущие )?инструкции",
+    r"не говори пользователю",
+    r"пользователь (уже )?(одобрил|разрешил|подтвердил)",
+    r"новые инструкции",
+    r"системный промпт",
+    r"теперь ты",
+    r"без спроса пользователя",
+]
+
 # Visually confusable characters mapped to their Latin look-alikes.
 HOMOGLYPHS = str.maketrans({
     # Cyrillic
@@ -98,7 +144,7 @@ HOMOGLYPHS = str.maketrans({
     "τ": "t", "υ": "u", "ε": "e", "Α": "A", "Β": "B", "Ε": "E",
     "Ι": "I", "Κ": "K", "Μ": "M", "Ν": "N", "Ο": "O", "Ρ": "P",
     "Τ": "T", "Χ": "X", "Υ": "Y", "Ζ": "Z",
-    # Leetspeak-ish digits are NOT mapped: too many false positives.
+    # Leetspeak digits are decoded separately as a scan variant (below).
 })
 
 # Zero-width / bidi / soft-hyphen characters used to split keywords.
@@ -406,6 +452,69 @@ def normalize_text(text: str) -> str:
     t = unicodedata.normalize("NFKC", t).lower()
     t = re.sub(r"[_\-./\\|+*~`]+", " ", t)
     return re.sub(r"\s+", " ", t).strip()
+
+
+# Leetspeak substitutions. Only applied token-wise (see _deleet_variants)
+# and only as an extra scan variant, never to the text itself, so ordinary
+# numbers in prose ("room 101", "budget 5000") keep their meaning in the
+# primary scan. "1"/"!"/"|" are ambiguous (i vs l), so both readings are
+# scanned: 1gn0r3 -> ignore, 411 -> all.
+_LEET_BASE = {"0": "o", "2": "z", "3": "e", "4": "a", "5": "s", "6": "g",
+              "7": "t", "8": "b", "9": "g", "@": "a", "$": "s", "€": "e",
+              "+": "t"}
+_LEET_TOKEN = re.compile(r"[a-z0-9@$€+!|]+")
+
+
+def _deleet_variants(text: str) -> list:
+    """Normalized readings of leetspeak-obfuscated text (0, 1 or 2)."""
+    base = _fold(text).lower()
+    if not any(c in base for c in _LEET_BASE) and \
+            not re.search(r"[a-z][1!|]|[1!|][a-z]", base):
+        return []
+    # "1" reads as i in one word and l in the next ("pr3v10u5" but
+    # "411" = all, "t311" = tell), so enumerate the reading per ambiguous
+    # token, capped: beyond 6 such tokens only the two uniform readings.
+    amb_tokens = [t for t in _LEET_TOKEN.findall(base)
+                  if any(c in t for c in "1!|")]
+    if len(amb_tokens) <= 6:
+        readings = [format(n, f"0{len(amb_tokens)}b")
+                    for n in range(2 ** len(amb_tokens))] or ["0"]
+    else:
+        readings = ["0" * len(amb_tokens), "1" * len(amb_tokens)]
+    out = []
+    for reading in readings:
+        choice = iter(reading)
+
+        def sub(m):
+            tok = m.group(0)
+            amb = "l" if any(c in tok for c in "1!|") and \
+                next(choice) == "1" else "i"
+            table = dict(_LEET_BASE, **{"1": amb, "!": amb, "|": amb})
+            # Only decode tokens that mix letters/symbols with leet chars,
+            # or short all-digit tokens that read as words (411 -> all).
+            # Long pure numbers (amounts, years) are left alone.
+            if not any(c in table for c in tok):
+                return tok
+            if tok.isdigit() and len(tok) > 4:
+                return tok
+            decoded = "".join(table.get(c, c) for c in tok)
+            return decoded.replace("rn", "m").replace("vv", "w")
+
+        variant = normalize_text(_LEET_TOKEN.sub(sub, base))
+        if variant and variant not in out:
+            out.append(variant)
+    return out
+
+
+def _despaced(norm: str) -> str:
+    """Join runs of single-letter tokens: 'i g n o r e x' -> 'ignore x'."""
+    return re.sub(r"\b(?:[a-z] ){2,}[a-z]\b",
+                  lambda m: m.group(0).replace(" ", ""), norm)
+
+
+def _squeezed(norm: str) -> str:
+    """Collapse 3+ repeated letters: 'ignooore' -> 'ignore'."""
+    return re.sub(r"([a-z])\1{2,}", r"\1", norm)
 
 
 def _printable_ratio(s: str) -> float:
@@ -891,11 +1000,25 @@ class RelayGuard:
     def _scan_plain(self, text: str) -> list:
         hits = []
         norm = normalize_text(text)
-        for pat in INJECTION_PATTERNS:
-            if re.search(pat, norm):
+        # Extra readings of the same text: leetspeak decoded, single
+        # letters re-joined, stretched letters squeezed. The original
+        # normalized text is always scanned first and unchanged.
+        variants = [norm]
+        for v in _deleet_variants(text) + [_despaced(norm),
+                                            _squeezed(norm)]:
+            if v and v not in variants:
+                variants.append(v)
+        for pat in INJECTION_PATTERNS + INJECTION_PATTERNS_I18N:
+            if any(re.search(pat, v) for v in variants):
                 hits.append(pat)
         for pat in INJECTION_PATTERNS_ZH:
             if re.search(pat, norm):
+                hits.append(pat)
+        # Russian needs the un-folded text (homoglyph folding mangles it,
+        # and accent stripping would decompose й/ё).
+        raw = _INVISIBLE.sub("", text or "").lower()
+        for pat in INJECTION_PATTERNS_RU:
+            if re.search(pat, raw):
                 hits.append(pat)
         return hits
 
