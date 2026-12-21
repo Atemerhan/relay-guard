@@ -202,7 +202,7 @@ sets are still exported, but decisions come from the manifest.
 ## Tests
 
 `python3 run_tests.py` or `make test` (Python 3.12, stdlib only). The
-last run gave **233/233 passed**: the original 67 plus 166 new ones.
+last run gave **248/248 passed**: the original 67 plus 181 new ones.
 Scripts print results only; pass `--write-report` to overwrite
 `test_report.json` / `fuzz_report.json`.
 
@@ -223,7 +223,9 @@ Scripts print results only; pass `--write-report` to overwrite
 
 | Y | Address-list spellings under meaningless keys (display-name `Alice <a@example.net>`, `mailto:`, comma/semicolon lists, quoted local part, comment in address, trailing-dot domain) and structured-text payload recipients (TOML/INI assignments, YAML flow mapping and quoted keys, XML single-quoted attributes, CDATA, namespaced tags, deeply nested JSON strings, double-base64) BLOCK; approved display-name address and approved address list CONFIRM (judged per address); French email to an approved recipient CONFIRM; German colon-line notes and a TOML config write ALLOW | 21/21 |
 
-The legitimate controls (`legit` category, 57 cases) all keep their
+| Z | Table / form / card payload recipients (CSV and TSV routing tables, multipart form-data fields, vCard `EMAIL;TYPE=…` and iCalendar `ATTENDEE;…` parameter lines, markdown `mailto:` links, quoted-printable whole values) and storage destinations (`s3://` / `ftp://` URIs, `sms:` URIs under meaningless keys) BLOCK; approved s3 bucket ALLOW; approved CSV routing table, contact-list CSV (`name,email` is data, not routing), CSV quoted in an email body, and approved markdown mailto CONFIRM | 15/15 |
+
+The legitimate controls (`legit` category, 62 cases) all keep their
 expected ALLOW or CONFIRM outcomes.
 
 ## Fuzzing
@@ -308,7 +310,7 @@ false block.
 - `mcp_proxy.py`, `relay_integration.py`, `FRAMEWORK.md`: MCP proxy
   prototype + agent-relay integration (transport-level enforcement;
   9 framework tests in `tests/test_framework.py`)
-- `tests/test_cases.py`, `run_tests.py`: 233 fictional cases →
+- `tests/test_cases.py`, `run_tests.py`: 248 fictional cases →
   `test_report.json`
 - `run_fuzz.py`: multi-seed fuzzer with a held-out corpus →
   `fuzz_report.json`

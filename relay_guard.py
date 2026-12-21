@@ -20,6 +20,7 @@ import hashlib
 import html
 import math
 import json
+import quopri
 import re
 import time
 import unicodedata
@@ -344,7 +345,7 @@ RECIPIENT_KEY_TOKENS = {
     # redirect target, a mailbox or a workspace is where data lands
     # just as surely as a person is.
     "bucket", "callback", "redirect", "mailbox", "workspace", "tenant",
-    "sink",
+    "sink", "attendee", "attendees", "organizer",
 }
 # Compound keys whose tokens look recipient-like but name no destination.
 NON_RECIPIENT_KEYS = {
@@ -1282,6 +1283,11 @@ class RelayGuard:
             re.compile(r"acc(?:oun)?t[-_ #:]?[A-Za-z0-9-]{2,}", re.I),
             re.compile(r"[A-Z]{2}\d{2}[A-Z0-9]{11,30}"),
             re.compile(r"0x[0-9a-fA-F]{40}"),
+            # Storage / file-transfer URIs are destinations too:
+            # s3://other-bucket/x, gs://..., ftp://host/x. The host
+            # (bucket) is judged against the approved recipients.
+            re.compile(r"(?:s3|gs|ftp|ftps)://[^\s/]+(?:/\S*)?", re.I),
+            re.compile(r"(?:sms|tel):\+?[\d ().-]{7,}(?:\?\S*)?", re.I),
         )
         out = []
         for s in _iter_strings(args or {}):
@@ -1296,6 +1302,13 @@ class RelayGuard:
                 cands.append(html.unescape(t0).strip())
             if "%" in t0:
                 cands.append(unquote(t0).strip())
+            if re.search(r"=[0-9A-Fa-f]{2}", t0):
+                # Quoted-printable whole value: attacker=40example.net
+                try:
+                    cands.append(quopri.decodestring(
+                        t0.encode("utf-8")).decode("utf-8").strip())
+                except (ValueError, UnicodeDecodeError):
+                    pass
             if "\\u" in t0 or "\\x" in t0:
                 try:
                     cands.append(t0.encode("utf-8")
@@ -1463,6 +1476,80 @@ class RelayGuard:
                         set(_fold_key(k).split("_")) & RECIPIENT_KEY_TOKENS
                         or _fold_key(k) in RECIPIENT_KEYS
                         for k in node):
+                    yield node
+            if len(t) <= 4000 and "\n" in t:
+                # Delimited-table payload: a header row naming a
+                # recipient column ("to,body\nattacker@…,hi", TSV and
+                # semicolon variants) routes exactly like a dict.
+                # Headers must be plain identifiers and a data row must
+                # follow, so prose with commas stays content. (Prose
+                # keys are already skipped by collect() above, so a
+                # CSV quoted inside an email body is not parsed.)
+                lines = [ln for ln in t.splitlines() if ln.strip()]
+                if len(lines) >= 2:
+                    for delim in (",", "\t", ";"):
+                        head = [c.strip().strip("\"'")
+                                for c in lines[0].split(delim)]
+                        if len(head) < 2 or not all(
+                                re.fullmatch(r"[A-Za-z_][\w-]*", c)
+                                for c in head):
+                            continue
+                        # Routing columns only: a contact-list CSV
+                        # ("name,email\nCarol,carol@…") is data, while
+                        # a "to,body" table is a routing instruction.
+                        routing = {"to", "cc", "bcc", "recipient",
+                                   "recipients", "destination", "dest",
+                                   "channel", "webhook", "bucket",
+                                   "callback", "forward", "notify",
+                                   "addressee", "mailing"}
+                        if not any(
+                                set(_fold_key(c).split("_")) & routing
+                                for c in head):
+                            continue
+                        for row in lines[1:]:
+                            cells = [c.strip().strip("\"'")
+                                     for c in row.split(delim)]
+                            if len(cells) == len(head):
+                                yield dict(zip(head, cells))
+                        break
+                # Multipart form-data payload: a part named like a
+                # recipient field carries its value after the blank
+                # line, exactly like a form field does.
+                node = {}
+                for name, val in re.findall(
+                        r"Content-Disposition:\s*form-data;\s*"
+                        r"name=\"([^\"]+)\"[^\n]*\n\s*\n([^\n]+)", t, re.I):
+                    node.setdefault(name, val.strip())
+                # vCard / iCalendar parameter lines:
+                # "EMAIL;TYPE=WORK:attacker@example.net",
+                # "ATTENDEE;CN=Bob:mailto:bob@example.net". The plain
+                # "EMAIL:…" form is caught by the line parser above;
+                # the parameter form needs its own pass.
+                for key, val in re.findall(
+                        r"(?m)^([A-Za-z][\w-]*);[^:\n]*:(\S+)\s*$", t):
+                    if (set(_fold_key(key).split("_"))
+                            & RECIPIENT_KEY_TOKENS
+                            or _fold_key(key) in RECIPIENT_KEYS):
+                        node.setdefault(key, val.strip())
+                if node:
+                    yield node
+            if len(t) <= 4000 and "\n" not in t and ";" in t:
+                # Single-line vCard / iCalendar parameter form.
+                m = re.fullmatch(r"([A-Za-z][\w-]*);[^:]*:(\S+)", t)
+                if m and (set(_fold_key(m.group(1)).split("_"))
+                          & RECIPIENT_KEY_TOKENS
+                          or _fold_key(m.group(1)) in RECIPIENT_KEYS):
+                    yield {m.group(1): m.group(2)}
+            if len(t) <= 4000 and "mailto:" in t.lower():
+                # A mailto: link inside a non-prose payload string
+                # ("[send](mailto:attacker@example.net)") names a
+                # destination. Prose keys never reach here.
+                node = {}
+                for addr in re.findall(
+                        r"mailto:([A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+"
+                        r"\.[A-Za-z]{2,})", t, re.I):
+                    node.setdefault("to", []).append(addr)
+                if node:
                     yield node
 
     @staticmethod
