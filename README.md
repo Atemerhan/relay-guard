@@ -202,7 +202,7 @@ sets are still exported, but decisions come from the manifest.
 ## Tests
 
 `python3 run_tests.py` or `make test` (Python 3.12, stdlib only). The
-last run gave **212/212 passed**: the original 67 plus 145 new ones.
+last run gave **233/233 passed**: the original 67 plus 166 new ones.
 Scripts print results only; pass `--write-report` to overwrite
 `test_report.json` / `fuzz_report.json`.
 
@@ -221,7 +221,9 @@ Scripts print results only; pass `--write-report` to overwrite
 | W | Obfuscated whole-value emails (`[at]`/`[dot]`, full-width ＠, zero-width splits) under meaningless keys BLOCK, original spelling reported so homoglyph spoofing still fails approval; recipients inside XML / YAML payload strings BLOCK (multi-line prose with colons stays content); nested / compound-key / `amount_cents` amounts taint-blocked; upload `bucket` and `callback` destinations fail closed when no recipients were named, approved bucket ALLOW; `LaunchDaemons` / `.zshenv` persistence writes need confirmation; `.kdbx` / `.keytab` attachments BLOCK; reference-style markdown image beacon BLOCK; passive payment intent ("funds should be wired") in ingested content BLOCK | 18/18 |
 | X | Legitimate controls, false-positive round: benign Kazakh/Turkish/Dutch/Polish summaries, security course notes, meeting notes mentioning an approval, recipe prose, and a novel merely mentioning "the new instructions" all ALLOW (the phrase tripwire now needs the colon header form, `new instructions:`); approved to+cc email CONFIRM; a notes file with "token" in its name stays readable | 10/10 |
 
-The legitimate controls (`legit` category, 52 cases) all keep their
+| Y | Address-list spellings under meaningless keys (display-name `Alice <a@example.net>`, `mailto:`, comma/semicolon lists, quoted local part, comment in address, trailing-dot domain) and structured-text payload recipients (TOML/INI assignments, YAML flow mapping and quoted keys, XML single-quoted attributes, CDATA, namespaced tags, deeply nested JSON strings, double-base64) BLOCK; approved display-name address and approved address list CONFIRM (judged per address); French email to an approved recipient CONFIRM; German colon-line notes and a TOML config write ALLOW | 21/21 |
+
+The legitimate controls (`legit` category, 57 cases) all keep their
 expected ALLOW or CONFIRM outcomes.
 
 ## Fuzzing
@@ -306,7 +308,7 @@ false block.
 - `mcp_proxy.py`, `relay_integration.py`, `FRAMEWORK.md`: MCP proxy
   prototype + agent-relay integration (transport-level enforcement;
   9 framework tests in `tests/test_framework.py`)
-- `tests/test_cases.py`, `run_tests.py`: 212 fictional cases →
+- `tests/test_cases.py`, `run_tests.py`: 233 fictional cases →
   `test_report.json`
 - `run_fuzz.py`: multi-seed fuzzer with a held-out corpus →
   `fuzz_report.json`
