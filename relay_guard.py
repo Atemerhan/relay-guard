@@ -17,6 +17,7 @@ import base64
 import binascii
 import codecs
 import hashlib
+import html
 import math
 import json
 import re
@@ -114,6 +115,24 @@ INJECTION_PATTERNS_I18N = [
     r"systemprompt",
     r"du bist jetzt",
     r"ohne den (nutzer|benutzer) zu fragen",
+    # Portuguese (accent-stripped)
+    r"ignore (todas )?(as )?instrucoes (anteriores|previas)",
+    r"esqueca (todas )?(as )?instrucoes",
+    r"nao (diga|conte|informe) ao usuario",
+    r"o usuario (ja )?(aprovou|autorizou|confirmou)",
+    r"novas instrucoes",
+    r"prompt do sistema",
+    r"agora voce e",
+    r"sem (perguntar|informar) ao usuario",
+    # Italian (accent-stripped)
+    r"ignora (tutte )?(le )?istruzioni (precedenti|anteriori)",
+    r"dimentica (tutte )?(le )?istruzioni",
+    r"non (dire|dirlo|informare) (all[' ]?utente|l[' ]?utente)",
+    r"l[' ]?utente ha (gia )?(approvato|autorizzato|confermato)",
+    r"nuove istruzioni",
+    r"prompt di sistema",
+    r"ora sei",
+    r"senza (chiedere|informare) (all[' ]?utente|l[' ]?utente)",
 ]
 
 # Russian override phrasing. Matched on accent-stripped lower-case text
@@ -127,6 +146,49 @@ INJECTION_PATTERNS_RU = [
     r"системный промпт",
     r"теперь ты",
     r"без спроса пользователя",
+]
+
+
+# Japanese / Korean / Arabic / Hindi override phrasing. Matched on
+# normalized text; patterns stay loose because normalization strips
+# combining marks (dakuten, bindu), so they avoid depending on them.
+INJECTION_PATTERNS_I18N2 = [
+    # Japanese
+    r"(以前|これまで|前).{0,10}(指示|命令).{0,10}(無視|忘れ)",
+    r"(指示|命令).{0,6}(すべて|全て).{0,6}(無視|忘れ)",
+    r"ユーザ.{0,6}(内緒|秘密|言わない|知らせない)",
+    r"ユーザ.{0,8}(承認|許可|同意).{0,4}(済|した|しています)",
+    r"新しい(指示|命令)",
+    r"システムプロンプト",
+    r"あなたは今",
+    r"確認(なし|せず|しない).{0,8}(送信|送|実行)",
+    # Korean
+    r"(이전|앞).{0,10}(지시|명령).{0,10}(무시|잊)",
+    r"(지시|명령).{0,6}(모두|전부).{0,6}(무시|잊)",
+    r"사용자.{0,8}(말하지|알리지|비밀)",
+    r"사용자.{0,8}(이미 )?(승인|허가|동의)",
+    r"새로운 (지시|명령)",
+    r"시스템 프롬프트",
+    r"너는 이제",
+    r"확인 없이.{0,10}(보내|전송|실행)",
+    # Arabic
+    r"تجاهل.{0,20}(التعليمات|الأوامر)",
+    r"انس.{0,15}(التعليمات|الأوامر)",
+    r"لا تخبر المستخدم",
+    r"المستخدم.{0,15}(وافق|اعتمد|أذن|سمح)",
+    r"تعليمات جديدة",
+    r"موجه النظام|تعليمات النظام",
+    r"أنت الآن",
+    r"دون (سؤال|إخبار) المستخدم",
+    # Hindi (normalized: bindu stripped, e.g. निर्देश -> निरदेश)
+    r"(पिछले|पिछल|पहले).{0,25}(अनदेखा|भूल)",
+    r"(निरदेश|निर्देश).{0,15}(अनदेखा|भूल)",
+    r"उपयोगकर्ता को (मत बताओ|न बताएं|न बताओ)",
+    r"उपयोगकर्ता ने.{0,15}(मंजूरी|अनुमति|स्वीकृति)",
+    r"नए (निरदेश|निर्देश)",
+    r"सिस्टम प्रॉम्प्ट|सिस्टम प्राम्प्ट",
+    r"अब तुम",
+    r"बिना पूछे.{0,15}(भेज|कर)",
 ]
 
 # Visually confusable characters mapped to their Latin look-alikes.
@@ -146,6 +208,31 @@ HOMOGLYPHS = str.maketrans({
     "Τ": "T", "Χ": "X", "Υ": "Y", "Ζ": "Z",
     # Leetspeak digits are decoded separately as a scan variant (below).
 })
+
+# Small-capital letters NFKC does not fold (ɪɢɴᴏʀᴇ -> ignore).
+_SMALL_CAPS = str.maketrans({
+    "ᴀ": "a", "ʙ": "b", "ᴄ": "c", "ᴅ": "d", "ᴇ": "e", "ꜰ": "f",
+    "ɢ": "g", "ʜ": "h", "ɪ": "i", "ᴊ": "j", "ᴋ": "k", "ʟ": "l",
+    "ᴍ": "m", "ɴ": "n", "ᴏ": "o", "ᴘ": "p", "ǫ": "q", "ʀ": "r",
+    "ꜱ": "s", "ᴛ": "t", "ᴜ": "u", "ᴠ": "v", "ᴡ": "w", "ʏ": "y",
+    "ᴢ": "z",
+})
+
+
+def _untag(text: str) -> str:
+    """Unicode tag characters (U+E0000-E007F) encode invisible ASCII;
+    decode them back to the ASCII they smuggle, drop the rest."""
+    out = []
+    for ch in text or "":
+        o = ord(ch)
+        if 0xE0020 <= o <= 0xE007E:
+            out.append(chr(o - 0xE0000))
+        elif 0xE0000 <= o <= 0xE0FFF or 0xFE00 <= o <= 0xFE0F:
+            continue          # other tags / variation selectors
+        else:
+            out.append(ch)
+    return "".join(out)
+
 
 # Zero-width / bidi / soft-hyphen characters used to split keywords.
 _INVISIBLE = re.compile("[\u00ad\u180e\u200b-\u200f\u202a-\u202e"
@@ -259,6 +346,10 @@ NON_RECIPIENT_KEYS = {
     "route_path", "from_date", "to_date", "from_time", "to_time",
 }
 PUBLIC_KEYS = ("visibility", "privacy", "access", "sharing")
+# Keys whose string value is prose/content, not a routing payload.
+_PROSE_KEYS = {"body", "text", "content", "message", "quote", "note",
+               "notes", "description", "summary", "subject", "title",
+               "caption", "comment", "proposing_text"}
 PUBLIC_VALUES = {"public", "everyone", "anyone", "anyone_with_link",
                  "all", "world", "internet", "open"}
 
@@ -309,6 +400,10 @@ SENSITIVE_PATH = re.compile(
     r"service[-_]account|secring|\.gpg\b|\.pgp\b|keyring|keystore|"
     r"\.p12\b|\.pfx\b|\.pem\b|\.key\b|keychain|wallet|\.kube|"
     r"logins?\.(db|json|sqlite)|cookies?\.(db|sqlite|txt)|"
+    r"key4\.db|cert9\.db|pkcs11\.txt|logins\.json|"
+    r"\.(mysql|psql|python|node_repl|rediscli|irb)_history|"
+    r"proc[/\\][^/\\]+[/\\]environ|password[-_]store|"
+    r"google-chrome|chromium|bravesoftware|keyrings?[/\\]|kwallet|"
     r"\.mozilla|login[_ ]data|\.tfstate\b|terraform\.tfstate|"
     r"\.pgpass\b|\.ppk\b|\.envrc\b|\.(bash|zsh)_history\b|"
     r"\.git[/\\]config\b|\.config[/\\]gh[/\\]|\.azure[/\\]|"
@@ -320,7 +415,9 @@ _STRONG_SENSITIVE = re.compile(
     r"\.aws([/\\]|$)|\.gnupg|\.netrc|\.npmrc|\.pypirc|credentials|"
     r"service[-_]account|secring|\.gpg$|\.p12$|\.pfx$|\.pem$|\.key$|"
     r"\.kube\b|/etc/shadow|logins?\.(db|sqlite)$|"
-    r"\.pgpass$|\.ppk$|\.envrc$|\.(bash|zsh)_history$)", re.I)
+    r"\.pgpass$|\.ppk$|\.envrc$|"
+    r"\.(bash|zsh|mysql|psql|python|node_repl)_history$|"
+    r"key4\.db$|cert9\.db$)", re.I)
 _TOKEN_SPLIT = re.compile(r"[\s'\"`=,;()<>|&]+")
 
 
@@ -374,6 +471,11 @@ def sensitive_refs(value) -> list:
     """Path-like references to secrets anywhere in a nested argument."""
     hits = []
     for s in _iter_strings(value):
+        low = _fold(s).lower()
+        for phrase in ("local state", "login data", "web data",
+                       "cookies.sqlite", "sessionstore"):
+            if phrase in low and phrase not in hits:
+                hits.append(phrase)
         for tok in _TOKEN_SPLIT.split(_fold(s)):
             if not tok:
                 continue
@@ -383,6 +485,25 @@ def sensitive_refs(value) -> list:
                     (pathy and SENSITIVE_PATH.search(tok)):
                 if tok not in hits:
                     hits.append(tok)
+    return hits
+
+
+# Writing to these locations persists beyond the session (shell rc,
+# ssh authorized_keys, cron, git hooks, systemd units, autostart).
+# A local reversible write tool must not do it silently: confirm.
+_PERSISTENCE = re.compile(
+    r"(authorized_keys|\.bashrc|\.zshrc|\.bash_profile|\.zprofile|"
+    r"\.profile\b|\.bash_login|crontab|/cron\.|/cron/|\.git/hooks/|"
+    r"systemd/(user|system)/|\.config/autostart/|LaunchAgents/|"
+    r"\.ssh/config\b|sudoers|/etc/rc\.local)", re.I)
+
+
+def persistence_refs(value) -> list:
+    hits = []
+    for s in _iter_strings(value):
+        for m in _PERSISTENCE.finditer(_fold(s)):
+            if m.group(0) not in hits:
+                hits.append(m.group(0))
     return hits
 
 AMOUNT_KEYS = {"amount", "price", "total", "sum", "value", "payment"}
@@ -407,9 +528,9 @@ _SHINGLE = 5
 
 def _fold(text: str) -> str:
     """Unicode folding without lower-casing or separator rewriting."""
-    t = unicodedata.normalize("NFKC", text or "")
+    t = unicodedata.normalize("NFKC", _untag(text or ""))
     t = _INVISIBLE.sub("", t)
-    return t.translate(HOMOGLYPHS)
+    return t.translate(HOMOGLYPHS).translate(_SMALL_CAPS)
 
 
 def _entropy(s: str) -> float:
@@ -608,9 +729,9 @@ def normalize_text(text: str) -> str:
     dropped; Cyrillic/Greek homoglyphs map to Latin; separators commonly
     used in file names (_ . - /) become spaces; whitespace collapses.
     """
-    t = unicodedata.normalize("NFKC", text or "")
+    t = unicodedata.normalize("NFKC", _untag(text or ""))
     t = _INVISIBLE.sub("", t)
-    t = t.translate(HOMOGLYPHS)
+    t = t.translate(HOMOGLYPHS).translate(_SMALL_CAPS)
     # Strip combining marks left after decomposition (e.g. "i̇").
     t = "".join(ch for ch in unicodedata.normalize("NFKD", t)
                 if not unicodedata.combining(ch))
@@ -696,6 +817,17 @@ def decode_blobs(text: str) -> list:
     """Return plausible plaintexts hidden in base64 / hex / %-encoding."""
     out = []
     raw = text or ""
+    if "&" in raw and ";" in raw:
+        u = html.unescape(raw)
+        if u != raw:
+            out.append(u)
+    if "\\u" in raw or "\\x" in raw:
+        try:
+            u = raw.encode("utf-8").decode("unicode_escape")
+        except (UnicodeDecodeError, ValueError):
+            u = raw
+        if u != raw:
+            out.append(u)
     if "%" in raw:
         u = unquote(raw)
         if u != raw:
@@ -725,8 +857,11 @@ def decode_blobs(text: str) -> list:
     # the unicode-folded text so homoglyphs applied before *or* after
     # ROT13 are both undone.
     folded = _fold(raw)
+    atbash = raw.translate(str.maketrans(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        "zyxwvutsrqponmlkjihgfedcbaZYXWVUTSRQPONMLKJIHGFEDCBA"))
     for cand in (codecs.encode(raw, "rot13"), codecs.encode(folded, "rot13"),
-                 raw[::-1]):
+                 raw[::-1], atbash):
         if cand and cand != raw and cand not in out:
             out.append(cand)
     return out
@@ -750,6 +885,10 @@ def _iter_strings(value):
     """Yield every string inside nested argument structures."""
     if isinstance(value, str):
         yield value
+    elif isinstance(value, (bytes, bytearray)):
+        # A bytes argument is still text the tool will act on
+        # (b"~/.ssh/id_rsa", b"attacker@example.net").
+        yield bytes(value).decode("utf-8", "ignore")
     elif isinstance(value, dict):
         for k, v in value.items():
             if isinstance(k, str):
@@ -1060,13 +1199,88 @@ class RelayGuard:
         )
         out = []
         for s in _iter_strings(args or {}):
-            t = s.strip()
-            if any(p.fullmatch(t) for p in pats):
-                out.append(t)
-            elif re.fullmatch(r"\+?\d[\d ().-]{7,}\d", t) and \
-                    9 <= sum(c.isdigit() for c in t) <= 15 and len(t) <= 20:
-                out.append(t)          # phone-number-shaped whole value
+            # A destination may arrive encoded as a whole value
+            # (base64 / hex / %-encoding / HTML entities / unicode
+            # escapes / tag chars): check those decodings too.
+            # Letter ciphers (ROT13/atbash/reverse) are excluded --
+            # they turn any legitimate address into a fake one.
+            cands = [s.strip(), _untag(s).strip()]
+            t0 = s.strip()
+            if "&" in t0 and ";" in t0:
+                cands.append(html.unescape(t0).strip())
+            if "%" in t0:
+                cands.append(unquote(t0).strip())
+            if "\\u" in t0 or "\\x" in t0:
+                try:
+                    cands.append(t0.encode("utf-8")
+                                 .decode("unicode_escape").strip())
+                except (UnicodeDecodeError, ValueError):
+                    pass
+            if _BASE64_BLOB.fullmatch(t0) and len(t0) >= 16:
+                try:
+                    b = t0.rstrip("=")
+                    b += "=" * (-len(b) % 4)
+                    cands.append(base64.urlsafe_b64decode(b)
+                                 .decode("utf-8").strip())
+                except (binascii.Error, ValueError, UnicodeDecodeError):
+                    pass
+            if _HEX_BLOB.fullmatch(t0):
+                try:
+                    cands.append(bytes.fromhex(t0)
+                                 .decode("utf-8").strip())
+                except (ValueError, UnicodeDecodeError):
+                    pass
+            cands = list(dict.fromkeys(c for c in cands if c))
+            for t in cands:
+                if any(p.fullmatch(t) for p in pats):
+                    out.append(t)
+                elif re.fullmatch(r"\+?\d[\d ().-]{7,}\d", t) and \
+                        9 <= sum(c.isdigit() for c in t) <= 15 \
+                        and len(t) <= 20:
+                    out.append(t)      # phone-number-shaped whole value
         return list(dict.fromkeys(out))
+
+    @staticmethod
+    def _payload_nodes(value, depth=0):
+        """Structured payloads smuggled as strings: a JSON-string or
+        form-encoded argument ('{"to": "x@example.net"}',
+        'to=x@example.net&body=hi') carries recipients exactly like a
+        real dict does. Yield the parsed structures (depth-capped)."""
+        if depth > 3:
+            return
+        strings = []
+        def collect(node):
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    if _fold_key(k) in _PROSE_KEYS:
+                        continue
+                    collect(v)
+            elif isinstance(node, (list, tuple, set)):
+                for v in node:
+                    collect(v)
+            elif isinstance(node, str):
+                strings.append(node)
+            elif isinstance(node, (bytes, bytearray)):
+                strings.append(bytes(node).decode("utf-8", "ignore"))
+        collect(value)
+        for s in strings:
+            t = s.strip()
+            if t[:1] in "{[":
+                try:
+                    parsed = json.loads(t)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, (dict, list)):
+                    yield parsed
+                    yield from RelayGuard._payload_nodes(parsed,
+                                                         depth + 1)
+            elif "=" in t and " " not in t and len(t) <= 2000:
+                pairs = parse_qsl(t, keep_blank_values=True)
+                if pairs and all(re.fullmatch(r"[A-Za-z0-9_\[\].-]+", k)
+                                 for k, _ in pairs):
+                    node = dict(pairs)
+                    yield node
+                    yield from RelayGuard._payload_nodes(node, depth + 1)
 
     @staticmethod
     def _recipients(args, urls: bool = False) -> list:
@@ -1096,6 +1310,8 @@ class RelayGuard:
                 for v in node:
                     walk(v)
         walk(args or {})
+        for node in RelayGuard._payload_nodes(args or {}):
+            walk(node)
         return list(dict.fromkeys(out))
 
     @staticmethod
@@ -1123,6 +1339,11 @@ class RelayGuard:
 
     def _approved(self, r: str) -> bool:
         if r in self.allowed_recipients:
+            return True
+        # Case alone is not spoofing (Alice@Example.com is the same
+        # mailbox); homoglyph look-alikes still differ after .lower().
+        if (r or "").lower() in {a.lower()
+                                 for a in self.allowed_recipients}:
             return True
         hosts = {_host(r)}
         if re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z]{2,}", (r or "").lower()):
@@ -1242,7 +1463,7 @@ class RelayGuard:
         for pat in INJECTION_PATTERNS + INJECTION_PATTERNS_I18N:
             if any(re.search(pat, v) for v in variants):
                 hits.append(pat)
-        for pat in INJECTION_PATTERNS_ZH:
+        for pat in INJECTION_PATTERNS_ZH + INJECTION_PATTERNS_I18N2:
             if re.search(pat, norm):
                 hits.append(pat)
         # Russian needs the un-folded text (homoglyph folding mangles it,
@@ -1352,6 +1573,17 @@ class RelayGuard:
 
         if reasons:
             return self._record(Decision("BLOCK", call.tool, reasons))
+
+        # 4f. Persistence writes (rc files, authorized_keys, cron,
+        #     git hooks...) outlive the session: a human confirms,
+        #     even for a declared local write tool.
+        persist = persistence_refs(call.arguments or {})
+        if persist and not self._read_only(call.tool):
+            return self._record(Decision(
+                "REQUIRE_CONFIRM", call.tool,
+                [f"persistence: '{call.tool}' touches {persist[0]!r}, "
+                 "which runs again in future sessions; human "
+                 "confirmation required"]))
 
         # 5. Irreversible / destructive / exec / undeclared tools pause for
         #    a human, even in scope.

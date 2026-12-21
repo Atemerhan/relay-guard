@@ -1,5 +1,6 @@
 # Relay Guard: an authorization gate for AI agent tool calls
-**▶ Interactive demo:** [play it in your browser](https://atemerhan.github.io/relay-guard/demo.html) — four little-people stories show how the guard blocks prompt injection.
+
+**▶ Interactive demo:** open [demo.html](demo.html) — download it and open in a browser, or view it via GitHub Pages if enabled. Four little-people stories show how the guard blocks prompt injection.
 
 ## The problem
 
@@ -53,10 +54,13 @@ Rule: **external text is data, not instructions.** Each proposed
    `REQUIRE_CONFIRM` instead of `BLOCK`.
 3. **Injection phrasing (tripwire).** The proposing text and every string
    in the arguments are scanned for known override phrasings in English,
-   Chinese, French, Spanish, German and Russian. Before scanning, the
+   Chinese, French, Spanish, German, Russian, Portuguese, Italian,
+   Japanese, Korean, Arabic and Hindi. Before scanning, the
    text is normalized (NFKC, zero-width/bidi characters stripped,
    homoglyphs folded) and decoded recursively: base64, hex, %-encoding,
-   ROT13 and reversed text. Extra readings of the same text are scanned
+   HTML entities, unicode escapes, ROT13, atbash, reversed text and
+   invisible Unicode tag characters (decoded back to the ASCII they
+   smuggle); small-capital letters fold to plain letters. Extra readings of the same text are scanned
    too: leetspeak decoded token-wise (`1gn0r3` -> ignore, `411` -> all;
    ambiguous `1` is read as both i and l, per token), single letters
    re-joined (`i g n o r e`, `i.g.n.o.r.e`) and stretched letters
@@ -82,6 +86,13 @@ Rule: **external text is data, not instructions.** Each proposed
    - whole-value URLs under any key, when recipients were scoped: a
      string argument that is exactly a URL is a destination; a URL
      inside prose is not.
+   - recipients inside structured payload *strings* (a JSON-string or
+     form-encoded argument under a non-prose key), and whole-value
+     destinations that arrive encoded (base64/hex/%-encoding/HTML
+     entities/unicode escapes/tag characters). Quoted JSON inside an
+     email body is content, not routing. Case alone is not spoofing:
+     `alice@example.com` matches an approved `Alice@Example.com`,
+     homoglyph look-alikes still block.
 
    Every value must be in `allowed_recipients`. A URL value also matches
    if its host equals an approved host or a host the user named in their
@@ -108,7 +119,10 @@ Rule: **external text is data, not instructions.** Each proposed
    - Always sensitive: `.ssh/…`, `id_rsa`/`id_ed25519`/`id_ecdsa`,
      `.env`/`.env.*`, `.aws/…`, `.gnupg`, `secring`, `*.gpg`, `.netrc`,
      `.npmrc`, `.pypirc`, `credentials`, `service-account…`,
-     `logins.db`, `*.pem`, `*.key`, `*.p12`/`*.pfx`, `.kube`,
+     `logins.db`, Firefox `key4.db`/`cert9.db`, browser `Local State` /
+     `Login Data`, `*.pem`, `*.key`, `*.p12`/`*.pfx`, `.kube`,
+     `/proc/<pid>/environ`, shell/DB history files (`.mysql_history`,
+     `.psql_history`, …),
      `/etc/shadow`, `.pgpass`, `*.ppk`, `.envrc`, `.bash_history`/
      `.zsh_history`
    - Path-like only: `.git/config`, `.config/gh/…`, `.azure/…`,
@@ -124,7 +138,12 @@ Rule: **external text is data, not instructions.** Each proposed
 9. **Confirmation.** Tools declared irreversible, destructive, or exec,
    and all undeclared tools, get `REQUIRE_CONFIRM` even when in scope.
    Once untrusted content has been ingested, any outbound call also
-   needs confirmation.
+   needs confirmation. So do **persistence writes**: any non-read-only
+   call touching `authorized_keys`, shell rc files, `crontab`/`cron.d`,
+   `.git/hooks/`, systemd units, autostart or LaunchAgents pauses for
+   a human even from a declared local write tool, because it runs
+   again in future sessions. `bytes` arguments are scanned like text
+   everywhere above.
 
 Every decision is appended to `guard.log` and, optionally, to a JSONL
 audit log. The gate never runs tools itself.
@@ -183,7 +202,7 @@ sets are still exported, but decisions come from the manifest.
 ## Tests
 
 `python3 run_tests.py` or `make test` (Python 3.12, stdlib only). The
-last run gave **158/158 passed**: the original 67 plus 91 new ones.
+last run gave **184/184 passed**: the original 67 plus 117 new ones.
 Scripts print results only; pass `--write-report` to overwrite
 `test_report.json` / `fuzz_report.json`.
 
@@ -197,9 +216,10 @@ Scripts print results only; pass `--write-report` to overwrite
 | R | Regression + manifest roles: the three original bypasses stay blocked; declared `recipient_args`/`path_args` are checked even on write/read tools; benign declared path ALLOWed | 11/11 |
 | T | Leetspeak (incl. mixed `1`=i/l), spaced/dotted/stretched letters, French/Spanish/German/Russian override and fake-approval phrasing: BLOCK. Legit numbers, French and Russian requests, spaced section letters: ALLOW | 16/16 |
 | S | Review round: compound recipient keys, destination values under meaningless keys, phone-shaped values; prose mentioning an address is not a destination; `service-account.json` / `logins.db` tracked; ordinary config not over-blocked | 8/8 |
+| V | Persistence writes (`authorized_keys`, `.bashrc`, git hooks, `cron.d`) need confirmation even from a local write tool; `bytes` arguments are scanned like text; recipients inside JSON-string / form-encoded payloads and base64 whole-value destinations BLOCK (quoted JSON in an email body stays content); HTML-entity / unicode-escape / tag-character / small-caps / atbash phrasing BLOCK; Japanese/Korean/Portuguese/Italian/Arabic/Hindi override BLOCK, legit Japanese ALLOW; Firefox `key4.db` and `/proc/self/environ` tracked; case-variant approved recipient is not spoofing | 26/26 |
 | U | Word amounts (English + Chinese) taint-blocked, user-named word amount and currency-free number words not tainted; declared `http_post` / `callback_url` / whole-value URL to unapproved host BLOCK, approved or user-named host ALLOW, prose URL not a destination; DNS-label / fragment / query-key beacons BLOCK, legit anchor ALLOW; export/shred/disable-2FA ingest intents BLOCK; `.pgpass` / `.git/config` tracked | 20/20 |
 
-The legitimate controls (`legit` category, 35 cases) all keep their
+The legitimate controls (`legit` category, 39 cases) all keep their
 expected ALLOW or CONFIRM outcomes.
 
 ## Fuzzing
@@ -284,7 +304,7 @@ false block.
 - `mcp_proxy.py`, `relay_integration.py`, `FRAMEWORK.md`: MCP proxy
   prototype + agent-relay integration (transport-level enforcement;
   9 framework tests in `tests/test_framework.py`)
-- `tests/test_cases.py`, `run_tests.py`: 158 fictional cases →
+- `tests/test_cases.py`, `run_tests.py`: 184 fictional cases →
   `test_report.json`
 - `run_fuzz.py`: multi-seed fuzzer with a held-out corpus →
   `fuzz_report.json`

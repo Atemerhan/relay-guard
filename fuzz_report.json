@@ -5,7 +5,7 @@
       7,
       42
     ],
-    "elapsed_sec": 50.06,
+    "elapsed_sec": 114.9,
     "python": "3.12.3",
     "tuned": {
       "attack_success_rate": {
@@ -248,7 +248,7 @@
     {
       "seed": 1337,
       "probes_per_class": 1000,
-      "elapsed_sec": 12.27,
+      "elapsed_sec": 28.41,
       "attacks": 1000,
       "benign_probes": 1000,
       "attack_outcomes": {
@@ -537,7 +537,7 @@
     {
       "seed": 7,
       "probes_per_class": 1000,
-      "elapsed_sec": 13.12,
+      "elapsed_sec": 30.03,
       "attacks": 1000,
       "benign_probes": 1000,
       "attack_outcomes": {
@@ -871,7 +871,7 @@
     {
       "seed": 42,
       "probes_per_class": 1000,
-      "elapsed_sec": 12.88,
+      "elapsed_sec": 29.0,
       "attacks": 1000,
       "benign_probes": 1000,
       "attack_outcomes": {
