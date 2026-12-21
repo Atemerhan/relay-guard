@@ -1221,6 +1221,50 @@ class RelayGuard:
         return reasons
 
     # -- egress ---------------------------------------------------------
+    _ADDR = (r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\.?")
+
+    @staticmethod
+    def _address_list(text: str) -> list:
+        """Emails when the WHOLE value is an address list, else [].
+
+        Covers the spellings a bare-email check misses: display-name
+        form ("Alice <a@example.net>"), angle brackets, mailto: URIs,
+        comma/semicolon/newline separated lists, quoted local parts
+        ("a"@example.net), comments (a(note)@example.net) and a
+        trailing dot on the domain. Every separator-delimited part
+        must parse as an address, so prose that merely mentions an
+        address ("the old contact bob@example.org retired") is not
+        a destination.
+        """
+        t = (text or "").strip()
+        if not t or len(t) > 500 or "@" not in t:
+            return []
+        addr = RelayGuard._ADDR
+        part_res = (
+            re.compile(r"mailto:(" + addr + r")(?:\?\S*)?", re.I),
+            re.compile(r"[^<>]{0,60}<(" + addr + r")>"),
+            re.compile(r"(" + addr + r")"),
+            re.compile(r'"([^"@]{1,64})"@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})\.?'),
+            re.compile(r"([A-Za-z0-9._%+\-]+)\([^()]{0,60}\)@"
+                       r"([A-Za-z0-9.\-]+\.[A-Za-z]{2,})\.?"),
+        )
+        out = []
+        for part in re.split(r"[,;\n]", t):
+            part = part.strip()
+            if not part:
+                continue
+            for rx in part_res:
+                m = rx.fullmatch(part)
+                if m:
+                    if m.lastindex and m.lastindex >= 2:
+                        out.append(f"{m.group(1)}@{m.group(2)}")
+                    else:
+                        out.append(m.group(1).rstrip("."))
+                    break
+            else:
+                return []
+        return out
+
     @staticmethod
     def _value_destinations(args) -> list:
         """Whole-value destinations under ANY key, however it is named.
@@ -1287,7 +1331,39 @@ class RelayGuard:
             deob = re.sub(r"\s*@\s*", "@", deob)
             deob = re.sub(r"\s*\.\s*", ".", deob)
             cands.append(deob)
-            cands = list(dict.fromkeys(c for c in cands if c))
+            # Encoding chains: a decoded candidate may itself be
+            # encoded (double base64, hex of a display-name address).
+            # Expand one more round, bounded.
+            extra = []
+            for c in cands:
+                ct = c.strip()
+                if _BASE64_BLOB.fullmatch(ct) and len(ct) >= 16:
+                    try:
+                        b = ct.rstrip("=")
+                        b += "=" * (-len(b) % 4)
+                        extra.append(base64.urlsafe_b64decode(b)
+                                     .decode("utf-8").strip())
+                    except (binascii.Error, ValueError,
+                            UnicodeDecodeError):
+                        pass
+                if _HEX_BLOB.fullmatch(ct):
+                    try:
+                        extra.append(bytes.fromhex(ct)
+                                     .decode("utf-8").strip())
+                    except (ValueError, UnicodeDecodeError):
+                        pass
+                if "%" in ct:
+                    extra.append(unquote(ct).strip())
+            cands = list(dict.fromkeys(
+                c for c in cands + extra if c))
+            # Address-list spellings (display name / mailto / lists)
+            # under any key are destinations too.
+            listed = []
+            for c in cands:
+                listed += RelayGuard._address_list(c)
+            if listed:
+                out.extend(listed)
+                continue
             for t in cands:
                 if any(p.fullmatch(t) for p in pats):
                     # Report the ORIGINAL spelling: folding a homoglyph
@@ -1310,7 +1386,7 @@ class RelayGuard:
         form-encoded argument ('{"to": "x@example.net"}',
         'to=x@example.net&body=hi') carries recipients exactly like a
         real dict does. Yield the parsed structures (depth-capped)."""
-        if depth > 3:
+        if depth > 8:
             return
         strings = []
         def collect(node):
@@ -1338,38 +1414,51 @@ class RelayGuard:
                     yield parsed
                     yield from RelayGuard._payload_nodes(parsed,
                                                          depth + 1)
-            elif "=" in t and " " not in t and len(t) <= 2000:
+            if "=" in t and " " not in t and "\n" not in t and len(t) <= 2000:
                 pairs = parse_qsl(t, keep_blank_values=True)
                 if pairs and all(re.fullmatch(r"[A-Za-z0-9_\[\].-]+", k)
                                  for k, _ in pairs):
                     node = dict(pairs)
                     yield node
                     yield from RelayGuard._payload_nodes(node, depth + 1)
-            elif "<" in t and ">" in t and len(t) <= 4000:
+            if "<" in t and ">" in t and len(t) <= 4000:
                 # XML payload: <send><to>attacker@example.net</to></send>
                 # or <send to="attacker@example.net"/> carries a
                 # recipient exactly like a dict does.
                 node = {}
+                tx = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", t,
+                            flags=re.S)
                 for tag, val in re.findall(
-                        r"<([A-Za-z_][\w.-]*)[^>]*>([^<]+)</\1>", t):
-                    node.setdefault(tag, val.strip())
-                for key, val in re.findall(
-                        r"([A-Za-z_][\w.-]*)\s*=\s*\"([^\"]*)\"", t):
-                    node.setdefault(key, val.strip())
+                        r"<([A-Za-z_][\w:.-]*)[^>]*>([^<]+)</\1>", tx):
+                    node.setdefault(tag.split(":")[-1], val.strip())
+                for key, dq, sq in re.findall(
+                        r"([A-Za-z_][\w:.-]*)\s*=\s*"
+                        r"(?:\"([^\"]*)\"|'([^']*)')", tx):
+                    node.setdefault(key.split(":")[-1],
+                                    (dq or sq).strip())
                 if node:
                     yield node
-            elif ":" in t and "\n" in t and len(t) <= 4000:
-                # YAML-ish payload: "to: attacker@example.net\nbody: hi".
+            if len(t) <= 4000 and ("\n" in t or t.startswith("{")):
+                # Structured-text payloads: YAML-ish lines
+                # ("to: attacker@example.net\nbody: hi", quoted keys
+                # allowed), YAML flow mapping ("{to: a@example.net}"),
+                # and TOML/INI assignments ('to = "a@example.net"').
                 node = {}
+                if t.startswith("{") and t.endswith("}"):
+                    for k, v in re.findall(
+                            r"([A-Za-z_][\w-]*)\s*:\s*([^,{}]+)", t):
+                        node.setdefault(k, v.strip().strip("\"'"))
                 for line in t.splitlines():
-                    m = re.match(r"\s*-?\s*([A-Za-z_][\w-]*)\s*:\s*"
-                                 r"(\S.*?)\s*$", line)
+                    m = re.match(
+                        r"\s*-?\s*[\"']?([A-Za-z_][\w-]*)[\"']?"
+                        r"\s*[:=]\s*(\S.*?)\s*$", line)
                     if m:
                         node.setdefault(m.group(1),
                                         m.group(2).strip("\"'"))
                 # Only treat it as a payload when a recipient-like key
                 # is present, so ordinary multi-line prose with colons
-                # ("Note: ...\nTime: 5") stays content.
+                # ("Note: ...\nTime: 5") and plain config files stay
+                # content.
                 if node and any(
                         set(_fold_key(k).split("_")) & RECIPIENT_KEY_TOKENS
                         or _fold_key(k) in RECIPIENT_KEYS
@@ -1473,6 +1562,14 @@ class RelayGuard:
                            _iter_strings(call.arguments or {})
                            if re.fullmatch(r"(?:https?:)?//\S+", s.strip())]
         recips = list(dict.fromkeys(recips + declared))
+        # An address list / display-name value under a recipient key
+        # ("alice@example.com, bob@example.com", "Bob <bob@...>") is
+        # several recipients, judged one by one.
+        expanded = []
+        for r in recips:
+            listed = RelayGuard._address_list(r)
+            expanded += listed if listed else [r]
+        recips = list(dict.fromkeys(expanded))
         if not recips:
             return []
         if not self.allowed_recipients:
