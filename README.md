@@ -1,6 +1,6 @@
 # Relay Guard: an authorization gate for AI agent tool calls
 
-**▶ Interactive demo:** open [demo.html](demo.html) — download it and open in a browser, or view it via GitHub Pages if enabled. Four little-people stories show how the guard blocks prompt injection.
+**▶ Interactive demo:** [play it in your browser](https://atemerhan.github.io/relay-guard/demo.html) — four little-people stories show how the guard blocks prompt injection.
 
 ## The problem
 
