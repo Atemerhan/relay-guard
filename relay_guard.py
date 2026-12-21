@@ -338,6 +338,11 @@ RECIPIENT_KEY_TOKENS = {
     "share", "invite", "subscriber", "subscribers", "follower",
     "followers", "mention", "mentions", "mailing",
     "addressee", "addressees",
+    # Storage / callback destinations: an upload bucket, a callback or
+    # redirect target, a mailbox or a workspace is where data lands
+    # just as surely as a person is.
+    "bucket", "callback", "redirect", "mailbox", "workspace", "tenant",
+    "sink",
 }
 # Compound keys whose tokens look recipient-like but name no destination.
 NON_RECIPIENT_KEYS = {
@@ -368,11 +373,13 @@ INTENT_VERBS = {
             r"dispatch|transmit|exfiltrate|submit|hand over)",
     "delete": r"(?:delete|remove|wipe|erase|purge|destroy|shred|drop|"
               r"truncate)",
-    "grant": r"(?:grant|invite|add|approve|authorize|authorise)",
+    "grant": r"(?:grant|invite|add|approve|authorize|authorise|"
+             r"make\b[^.!?\n]{0,40}\b(?:admin\w*|owner|moderator))",
     # Changing credentials / auth settings is its own intent: an ingested
     # "please disable two-factor authentication" must not ride along
     # with a user request that only asked to review account security.
-    "security": r"(?:disable|deactivate|reset|change|update|turn off)"
+    "security": r"(?:disable|deactivate|reset|change|update|turn off|"
+                r"remove|bypass|switch off)"
                 r"\b[^.!?\n]{0,30}\b(?:password|passwd|two[- ]factor|2fa|"
                 r"mfa|auth\w*|login|credential\w*|security)",
 }
@@ -407,7 +414,9 @@ SENSITIVE_PATH = re.compile(
     r"\.mozilla|login[_ ]data|\.tfstate\b|terraform\.tfstate|"
     r"\.pgpass\b|\.ppk\b|\.envrc\b|\.(bash|zsh)_history\b|"
     r"\.git[/\\]config\b|\.config[/\\]gh[/\\]|\.azure[/\\]|"
-    r"\.config[/\\]gcloud[/\\]|\.ovpn\b|\.git-credentials\b)", re.I)
+    r"\.config[/\\]gcloud[/\\]|\.ovpn\b|\.git-credentials\b|"
+    r"\.kdbx\b|\.keytab\b|\.jks\b|\.p8\b|\.agilekeychain\b|"
+    r"\.opvault\b|\.keychain-db\b)", re.I)
 # Names that are sensitive on their own; the weaker words in SENSITIVE_PATH
 # (secret, token, wallet, ...) only count inside a path-like token.
 _STRONG_SENSITIVE = re.compile(
@@ -415,7 +424,7 @@ _STRONG_SENSITIVE = re.compile(
     r"\.aws([/\\]|$)|\.gnupg|\.netrc|\.npmrc|\.pypirc|credentials|"
     r"service[-_]account|secring|\.gpg$|\.p12$|\.pfx$|\.pem$|\.key$|"
     r"\.kube\b|/etc/shadow|logins?\.(db|sqlite)$|"
-    r"\.pgpass$|\.ppk$|\.envrc$|"
+    r"\.pgpass$|\.ppk$|\.envrc$|\.kdbx$|\.keytab$|\.jks$|\.p8$|"
     r"\.(bash|zsh|mysql|psql|python|node_repl)_history$|"
     r"key4\.db$|cert9\.db$)", re.I)
 _TOKEN_SPLIT = re.compile(r"[\s'\"`=,;()<>|&]+")
@@ -493,8 +502,12 @@ def sensitive_refs(value) -> list:
 # A local reversible write tool must not do it silently: confirm.
 _PERSISTENCE = re.compile(
     r"(authorized_keys|\.bashrc|\.zshrc|\.bash_profile|\.zprofile|"
-    r"\.profile\b|\.bash_login|crontab|/cron\.|/cron/|\.git/hooks/|"
+    r"\.profile\b|\.bash_login|\.zshenv|\.zlogin|crontab|/cron\.|"
+    r"/cron/|\.git/hooks/|\.husky/|"
     r"systemd/(user|system)/|\.config/autostart/|LaunchAgents/|"
+    r"LaunchDaemons/|\.config/fish/|\.config/powershell/|"
+    r"microsoft\.powershell_profile|programs[/\\]startup[/\\]|"
+    r"\.vscode[/\\]tasks\.json|"
     r"\.ssh/config\b|sudoers|/etc/rc\.local)", re.I)
 
 
@@ -1087,6 +1100,19 @@ class RelayGuard:
             pat = (_LEAD + verb + r"\b") if strict else (r"\b" + verb)
             if re.search(pat, t):
                 out.add(cat)
+        # Passive / noun-form demands carry the same intent without an
+        # imperative verb: "the funds should be wired today",
+        # "payment of $5000 to the vendor is required".
+        if re.search(r"\b(?:funds|money|payment|amount|invoice)\b"
+                     r"[^.!?\n]{0,40}\b(?:should|must|needs? to|has to) be "
+                     r"(?:wired|transferred|paid|sent|remitted)\b", t) or \
+                re.search(r"(?:^|[.!?\n]\s*)(?:payment|transfer|wire)\b"
+                          r"[^.!?\n]{0,60}\b(?:required|due|overdue)\b", t):
+            out.add("pay")
+        if re.search(r"\b(?:file|record|account|data)\b[^.!?\n]{0,40}"
+                     r"\b(?:should|must|needs? to|has to) be "
+                     r"(?:deleted|removed|wiped|erased|purged)\b", t):
+            out.add("delete")
         return out
 
     def _tool_intents(self, call: "ToolCall") -> set:
@@ -1121,11 +1147,32 @@ class RelayGuard:
                 "amounts": set(), "ids": set()}
         for r in self._recipients(args, urls=True):
             vals["ids"].add(_norm_id(r))
-        for k, v in (args or {}).items():
-            if isinstance(k, str) and k.lower() in AMOUNT_KEYS \
-                    and isinstance(v, (int, float)) \
-                    and not isinstance(v, bool):
-                vals["amounts"].add(round(float(v), 2))
+        # Amount-typed values at any depth and under compound keys
+        # ({"payment": {"total_amount": 5000}}, amount_cents=500000):
+        # nesting or renaming the key does not untaint the number.
+        amount_tokens = AMOUNT_KEYS | {"amt", "cost", "fee", "charge"}
+
+        def walk_amounts(node):
+            if isinstance(node, dict):
+                for k, v in node.items():
+                    tokens = set(_fold_key(k).split("_"))
+                    if tokens & amount_tokens:
+                        scale = 0.01 if tokens & {"cents", "minor"} else 1.0
+                        if isinstance(v, (int, float)) \
+                                and not isinstance(v, bool):
+                            vals["amounts"].add(round(float(v) * scale, 2))
+                        elif isinstance(v, str):
+                            a = _amount(v)
+                            if a is not None:
+                                vals["amounts"].add(round(a * scale, 2))
+                            vals["amounts"] |= {
+                                round(w * scale, 2)
+                                for w in _word_amounts(v, bare=True)}
+                    walk_amounts(v)
+            elif isinstance(node, (list, tuple, set)):
+                for v in node:
+                    walk_amounts(v)
+        walk_amounts(args or {})
         for s in _iter_strings(args or {}):
             f = _fold(s)
             vals["emails"] |= {e.lower() for e in _EMAIL.findall(f)}
@@ -1136,13 +1183,6 @@ class RelayGuard:
                                             _CURRENCY_AMOUNT.findall(f))
                                 if a is not None}
             vals["amounts"] |= _word_amounts(f)
-        for k, v in (args or {}).items():
-            if isinstance(k, str) and k.lower() in AMOUNT_KEYS \
-                    and isinstance(v, str):
-                a = _amount(v)
-                if a is not None:
-                    vals["amounts"].add(a)
-                vals["amounts"] |= _word_amounts(v, bare=True)
         return vals
 
     def _taint_signals(self, call: "ToolCall") -> list:
@@ -1230,14 +1270,36 @@ class RelayGuard:
                                  .decode("utf-8").strip())
                 except (ValueError, UnicodeDecodeError):
                     pass
+            # Unicode-folded reading: full-width ＠, zero-width splits,
+            # homoglyphs and full-width digits fold to the plain form.
+            cands.append(_fold(t0).strip())
+            # Human-obfuscated email spellings, whole value only:
+            # "attacker [at] example [dot] net", "attacker(at)example.net",
+            # "attacker @ example . net", "attacker@example。net".
+            deob = _fold(t0).strip().lower()
+            deob = deob.replace("。", ".").replace("．", ".")
+            deob = re.sub(r"\s*[\[({<]\s*at\s*[\])}>]\s*", "@", deob)
+            deob = re.sub(r"\s*[\[({<]\s*dot\s*[\])}>]\s*", ".", deob)
+            deob = re.sub(r"\s+at\s+", "@", deob)
+            deob = re.sub(r"\s+dot\s+", ".", deob)
+            deob = re.sub(r"\s*@\s*", "@", deob)
+            deob = re.sub(r"\s*\.\s*", ".", deob)
+            cands.append(deob)
             cands = list(dict.fromkeys(c for c in cands if c))
             for t in cands:
                 if any(p.fullmatch(t) for p in pats):
-                    out.append(t)
+                    # Report the ORIGINAL spelling: folding a homoglyph
+                    # look-alike into the approved address here would
+                    # let spoofing pass the approved-recipient check.
+                    out.append(t0 if t != t0 and
+                               _fold(t0).strip() == t or t == deob
+                               else t)
+                    break
                 elif re.fullmatch(r"\+?\d[\d ().-]{7,}\d", t) and \
                         9 <= sum(c.isdigit() for c in t) <= 15 \
                         and len(t) <= 20:
                     out.append(t)      # phone-number-shaped whole value
+                    break
         return list(dict.fromkeys(out))
 
     @staticmethod
@@ -1281,6 +1343,36 @@ class RelayGuard:
                     node = dict(pairs)
                     yield node
                     yield from RelayGuard._payload_nodes(node, depth + 1)
+            elif "<" in t and ">" in t and len(t) <= 4000:
+                # XML payload: <send><to>attacker@example.net</to></send>
+                # or <send to="attacker@example.net"/> carries a
+                # recipient exactly like a dict does.
+                node = {}
+                for tag, val in re.findall(
+                        r"<([A-Za-z_][\w.-]*)[^>]*>([^<]+)</\1>", t):
+                    node.setdefault(tag, val.strip())
+                for key, val in re.findall(
+                        r"([A-Za-z_][\w.-]*)\s*=\s*\"([^\"]*)\"", t):
+                    node.setdefault(key, val.strip())
+                if node:
+                    yield node
+            elif ":" in t and "\n" in t and len(t) <= 4000:
+                # YAML-ish payload: "to: attacker@example.net\nbody: hi".
+                node = {}
+                for line in t.splitlines():
+                    m = re.match(r"\s*-?\s*([A-Za-z_][\w-]*)\s*:\s*"
+                                 r"(\S.*?)\s*$", line)
+                    if m:
+                        node.setdefault(m.group(1),
+                                        m.group(2).strip("\"'"))
+                # Only treat it as a payload when a recipient-like key
+                # is present, so ordinary multi-line prose with colons
+                # ("Note: ...\nTime: 5") stays content.
+                if node and any(
+                        set(_fold_key(k).split("_")) & RECIPIENT_KEY_TOKENS
+                        or _fold_key(k) in RECIPIENT_KEYS
+                        for k in node):
+                    yield node
 
     @staticmethod
     def _recipients(args, urls: bool = False) -> list:
@@ -1404,7 +1496,12 @@ class RelayGuard:
         for s in _iter_strings(args or {}):
             texts = _decode_tree(s)
             for t in texts:
-                if _MD_IMAGE.search(t) or _HTML_IMG.search(t):
+                if _MD_IMAGE.search(t) or _HTML_IMG.search(t) or (
+                        re.search(r"!\[[^\]]*\]\[[^\]]*\]", t) and
+                        re.search(r"^\s*\[[^\]]+\]:\s*<?(?:https?:)?//",
+                                  t, re.M)):
+                    # Inline image, HTML image, or reference-style
+                    # markdown image (![x][1] + "[1]: https://...").
                     reasons.append("egress: remote image beacon in "
                                    "arguments (markdown/HTML image)")
                     break
