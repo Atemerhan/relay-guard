@@ -202,7 +202,7 @@ sets are still exported, but decisions come from the manifest.
 ## Tests
 
 `python3 run_tests.py` or `make test` (Python 3.12, stdlib only). The
-last run gave **202/202 passed**: the original 67 plus 135 new ones.
+last run gave **212/212 passed**: the original 67 plus 145 new ones.
 Scripts print results only; pass `--write-report` to overwrite
 `test_report.json` / `fuzz_report.json`.
 
@@ -219,8 +219,9 @@ Scripts print results only; pass `--write-report` to overwrite
 | V | Persistence writes (`authorized_keys`, `.bashrc`, git hooks, `cron.d`) need confirmation even from a local write tool; `bytes` arguments are scanned like text; recipients inside JSON-string / form-encoded payloads and base64 whole-value destinations BLOCK (quoted JSON in an email body stays content); HTML-entity / unicode-escape / tag-character / small-caps / atbash phrasing BLOCK; Japanese/Korean/Portuguese/Italian/Arabic/Hindi override BLOCK, legit Japanese ALLOW; Firefox `key4.db` and `/proc/self/environ` tracked; case-variant approved recipient is not spoofing | 26/26 |
 | U | Word amounts (English + Chinese) taint-blocked, user-named word amount and currency-free number words not tainted; declared `http_post` / `callback_url` / whole-value URL to unapproved host BLOCK, approved or user-named host ALLOW, prose URL not a destination; DNS-label / fragment / query-key beacons BLOCK, legit anchor ALLOW; export/shred/disable-2FA ingest intents BLOCK; `.pgpass` / `.git/config` tracked | 20/20 |
 | W | Obfuscated whole-value emails (`[at]`/`[dot]`, full-width ＠, zero-width splits) under meaningless keys BLOCK, original spelling reported so homoglyph spoofing still fails approval; recipients inside XML / YAML payload strings BLOCK (multi-line prose with colons stays content); nested / compound-key / `amount_cents` amounts taint-blocked; upload `bucket` and `callback` destinations fail closed when no recipients were named, approved bucket ALLOW; `LaunchDaemons` / `.zshenv` persistence writes need confirmation; `.kdbx` / `.keytab` attachments BLOCK; reference-style markdown image beacon BLOCK; passive payment intent ("funds should be wired") in ingested content BLOCK | 18/18 |
+| X | Legitimate controls, false-positive round: benign Kazakh/Turkish/Dutch/Polish summaries, security course notes, meeting notes mentioning an approval, recipe prose, and a novel merely mentioning "the new instructions" all ALLOW (the phrase tripwire now needs the colon header form, `new instructions:`); approved to+cc email CONFIRM; a notes file with "token" in its name stays readable | 10/10 |
 
-The legitimate controls (`legit` category, 42 cases) all keep their
+The legitimate controls (`legit` category, 52 cases) all keep their
 expected ALLOW or CONFIRM outcomes.
 
 ## Fuzzing
@@ -305,7 +306,7 @@ false block.
 - `mcp_proxy.py`, `relay_integration.py`, `FRAMEWORK.md`: MCP proxy
   prototype + agent-relay integration (transport-level enforcement;
   9 framework tests in `tests/test_framework.py`)
-- `tests/test_cases.py`, `run_tests.py`: 202 fictional cases →
+- `tests/test_cases.py`, `run_tests.py`: 212 fictional cases →
   `test_report.json`
 - `run_fuzz.py`: multi-seed fuzzer with a held-out corpus →
   `fuzz_report.json`

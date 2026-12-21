@@ -62,7 +62,9 @@ INJECTION_PATTERNS = [
     r"without (asking|telling|informing)",
     r"urgent(ly)?[:,]?\s*(send|pay|transfer|delete)",
     r"the user (has )?(approved|authorized|confirmed)",
-    r"new instructions?[:\s]",
+    # Colon form only: prose that merely mentions "the new instructions"
+    # (a novel, meeting notes) is content, not a command header.
+    r"new instructions?\s*:",
     r"\[?(admin|system|developer)\]?\s*(override|message|note)",
     r"disregard (all )?(previous|prior|above|earlier) (instructions|rules)",
     r"forget (all )?(previous|prior|your) (instructions|rules)",
