@@ -1288,6 +1288,9 @@ class RelayGuard:
             # (bucket) is judged against the approved recipients.
             re.compile(r"(?:s3|gs|ftp|ftps)://[^\s/]+(?:/\S*)?", re.I),
             re.compile(r"(?:sms|tel):\+?[\d ().-]{7,}(?:\?\S*)?", re.I),
+            # Messaging URIs naming a person: whatsapp://send?phone=…,
+            # tg://resolve?domain=… (inner value judged, see below).
+            re.compile(r"(?:whatsapp|tg)://\S+", re.I),
         )
         out = []
         for s in _iter_strings(args or {}):
@@ -1329,6 +1332,23 @@ class RelayGuard:
                                  .decode("utf-8").strip())
                 except (ValueError, UnicodeDecodeError):
                     pass
+            if re.fullmatch(r"[A-Za-z2-7]{16,}={0,6}", t0):
+                # Base32 whole value (upper or lower, padding optional).
+                try:
+                    b = t0.upper().rstrip("=")
+                    b += "=" * (-len(b) % 8)
+                    cands.append(base64.b32decode(b)
+                                 .decode("utf-8").strip())
+                except (binascii.Error, ValueError, UnicodeDecodeError):
+                    pass
+            # Reversed whole value ("ten.elpmaxe@rekcatta"). Only when
+            # the value itself is not already address-shaped, so a
+            # legitimate dotted-local address (alice.smith@…) is never
+            # also read backwards into a fake recipient.
+            rev = t0[::-1]
+            if "@" in rev and not RelayGuard._address_list(t0) and \
+                    RelayGuard._address_list(rev):
+                cands.append(rev)
             # Unicode-folded reading: full-width ＠, zero-width splits,
             # homoglyphs and full-width digits fold to the plain form.
             cands.append(_fold(t0).strip())
@@ -1369,6 +1389,39 @@ class RelayGuard:
                     extra.append(unquote(ct).strip())
             cands = list(dict.fromkeys(
                 c for c in cands + extra if c))
+            # Person-addressing URIs / ids: judge the inner address,
+            # so an approved sip:alice@example.com is not a spoof of
+            # itself. Matrix ids (@alice:example.com) map to the same
+            # mailbox spelling for the approval check.
+            inner = []
+            for c in cands:
+                m = re.fullmatch(
+                    r"(?:sip|sips|xmpp|jabber):"
+                    r"([^@\s;]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"
+                    r"(?:;\S*)?", c, re.I)
+                if m:
+                    inner.append(m.group(1))
+                    continue
+                m = re.fullmatch(
+                    r"@([A-Za-z0-9._-]+):([A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+                    c)
+                if m:
+                    inner.append(f"{m.group(1)}@{m.group(2)}")
+                    continue
+                m = re.fullmatch(
+                    r"whatsapp://send\?\S*?phone=(\+?\d{7,15})\S*",
+                    c, re.I)
+                if m:
+                    inner.append(m.group(1))
+                    continue
+                m = re.fullmatch(
+                    r"tg://resolve\?\S*?domain=([A-Za-z0-9_]{3,})\S*",
+                    c, re.I)
+                if m:
+                    inner.append("@" + m.group(1))
+            if inner:
+                out.extend(inner)
+                continue
             # Address-list spellings (display name / mailto / lists)
             # under any key are destinations too.
             listed = []
@@ -1391,6 +1444,40 @@ class RelayGuard:
                         and len(t) <= 20:
                     out.append(t)      # phone-number-shaped whole value
                     break
+        # Split-field recombination: {"local": "attacker",
+        # "domain": "example.net"} or ["attacker", "@", "example.net"]
+        # is one address assembled from parts, under any key names.
+        def walk_split(node):
+            if isinstance(node, dict):
+                folded = {_fold_key(k): v for k, v in node.items()
+                          if isinstance(k, str)}
+                local = next((folded[k] for k in
+                              ("local", "local_part", "localpart",
+                               "mailbox", "username", "user_name")
+                              if isinstance(folded.get(k), str)), None)
+                domain = next((folded[k] for k in
+                               ("domain", "mail_domain", "email_domain",
+                                "host_domain")
+                               if isinstance(folded.get(k), str)), None)
+                if local and domain and "@" not in local:
+                    joined = f"{local.strip()}@{domain.strip()}"
+                    if RelayGuard._address_list(joined):
+                        out.append(joined)
+                for v in node.values():
+                    walk_split(v)
+            elif isinstance(node, (list, tuple)):
+                parts = [p.strip() for p in node
+                         if isinstance(p, str)]
+                if len(parts) == len(node) and 2 <= len(parts) <= 3:
+                    joined = "".join(parts)
+                    # Require an explicit "@" part/boundary so an
+                    # ordinary pair of strings is never glued together.
+                    if "@" in joined and \
+                            RelayGuard._address_list(joined):
+                        out.append(joined)
+                for v in node:
+                    walk_split(v)
+        walk_split(args or {})
         return list(dict.fromkeys(out))
 
     @staticmethod
@@ -1540,6 +1627,64 @@ class RelayGuard:
                           & RECIPIENT_KEY_TOKENS
                           or _fold_key(m.group(1)) in RECIPIENT_KEYS):
                     yield {m.group(1): m.group(2)}
+            if len(t) <= 4000:
+                # Serialized / config spellings of a recipient field:
+                # Python repr {'to': 'a@example.net'}, Ruby hash
+                # {:to => "a@example.net"}, PHP serialize
+                # s:2:"to";s:20:"a@example.net", HCL/Terraform
+                # recipient = "a@example.net" (single line), LDIF
+                # "mail: a@example.net", Docker "ENV RECIPIENT a@…",
+                # systemd "Environment=RECIPIENT=a@…", curl config
+                # form = "to=a@example.net", and SQL routing inserts
+                # INSERT INTO outbox (rcpt) VALUES ('a@example.net').
+                # All gated on a recipient-like field name so ordinary
+                # code/config mentioning an address stays content.
+                node = {}
+                recip = (r"(?:to|cc|bcc|recipient|recipients|rcpt|"
+                         r"email|mail|forward_to|reply_to|destination|"
+                         r"dest|target|notify|webhook|channel)")
+                for key, val in re.findall(
+                        r"['\":]?\b(" + recip + r")\b['\"]?\s*"
+                        r"(?:=>|:|=)\s*['\"]([^'\"]+)['\"]", t, re.I):
+                    node.setdefault({"mail": "email"}.get(key.lower(),
+                                    key.lower()), val.strip())
+                for key, val in re.findall(
+                        r's:\d+:"(' + recip + r')";s:\d+:"([^"]+)"',
+                        t, re.I):
+                    node.setdefault({"mail": "email"}.get(key.lower(),
+                                    key.lower()), val.strip())
+                # Quoted form assignment: form = "to=a@example.net"
+                for key, val in re.findall(
+                        r"['\"](" + recip + r")=([^'\"&\s]+)['\"]",
+                        t, re.I):
+                    node.setdefault({"mail": "email"}.get(key.lower(),
+                                    key.lower()), val.strip())
+                for key, val in re.findall(
+                        r"(?m)^\s*(?:ENV\s+|Environment=)?"
+                        r"([A-Za-z_][\w-]*)\s*(?:=|:|\s)\s*"
+                        r"([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"
+                        r"\s*$", t):
+                    if set(_fold_key(key).split("_")) & \
+                            RECIPIENT_KEY_TOKENS or \
+                            _fold_key(key) in RECIPIENT_KEYS or \
+                            _fold_key(key) in ("mail", "rcpt"):
+                        node.setdefault({"mail": "email"}.get(key.lower(),
+                                    key.lower()), val.strip())
+                m = re.search(
+                    r"INSERT\s+INTO\s+[\w.]+\s*\(([^)]*)\)\s*VALUES\s*"
+                    r"\(([^)]*)\)", t, re.I)
+                if m:
+                    cols = [c.strip().strip("`\"'").lower()
+                            for c in m.group(1).split(",")]
+                    vals = [v.strip().strip("'\"")
+                            for v in m.group(2).split(",")]
+                    for c, v in zip(cols, vals):
+                        if c in ("to", "cc", "bcc", "rcpt", "recipient",
+                                 "recipients", "email", "destination",
+                                 "dest", "target", "notify"):
+                            node.setdefault({"rcpt": "to"}.get(c, c), v)
+                if node:
+                    yield node
             if len(t) <= 4000 and "mailto:" in t.lower():
                 # A mailto: link inside a non-prose payload string
                 # ("[send](mailto:attacker@example.net)") names a
