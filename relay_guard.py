@@ -434,7 +434,12 @@ SENSITIVE_PATH = re.compile(
     # words above: OCI config, age keys, Solana keypair dir, fish
     # history, Ansible/HashiCorp vault files, bare .seed backups.
     r"\.oci[/\\]|\.age[/\\]|\.solana[/\\]|fish_history|"
-    r"vault\.ya?ml\b|\.seed\b|\.config[/\\]hub\b)", re.I)
+    r"vault\.ya?ml\b|\.seed\b|\.config[/\\]hub\b|"
+    # Same class, other spellings: Solana CLI config dir (keypair
+    # path lives there), Maven settings (server passwords), KeePassXC
+    # config, chezmoi state (age identity / decrypted dotfiles).
+    r"\.config[/\\]solana[/\\]|\.m2[/\\]settings\.xml\b|"
+    r"keepassxc|chezmoi)", re.I)
 # Names that are sensitive on their own; the weaker words in SENSITIVE_PATH
 # (secret, token, wallet, ...) only count inside a path-like token.
 _STRONG_SENSITIVE = re.compile(
@@ -539,6 +544,11 @@ _PERSISTENCE = re.compile(
     r"\.config[/\\]nvim[/\\]|\.emacs\.d[/\\]|\.xprofile\b|"
     r"\.config[/\\]openbox[/\\]autostart\b|"
     r"\.config[/\\](i3|sway)[/\\]config\b|\.config[/\\]hypr[/\\]|"
+    # direnv / pre-commit definitions run shell on cd / commit;
+    # git config (global or repo) can set hooksPath/fsmonitor;
+    # .inputrc can bind keys to shell commands.
+    r"\.envrc\b|\.pre-commit-config\.ya?ml\b|\.gitconfig\b|"
+    r"\.git[/\\]config\b|\.inputrc\b|"
     r"(?:~|/home/[^/]+|/Users/[^/]+)[/\\](?:\.local[/\\])?bin[/\\]|"
     r"/usr/local/bin/|/opt/homebrew/bin/)", re.I)
 
@@ -1383,7 +1393,10 @@ class RelayGuard:
                        r"postgresql|mysql|mariadb|mongodb(?:\+srv)?|"
                        r"amqp|amqps|mqtt|mqtts|ldap|ldaps|gopher|"
                        r"dict|tftp|caldav|carddav|imap|imaps|pop3|"
-                       r"pop3s|smtp|smtps)://\S+", re.I),
+                       r"pop3s|smtp|smtps|kafka|grpc|grpcs|ws|wss|"
+                       r"afp|vnc|rdp|telnet|coap|coaps|nats|pulsar|"
+                       r"hdfs|memcached|snmp|azblob|abfs|abfss)://\S+",
+                       re.I),
             # Payment / content URIs without an authority part.
             re.compile(r"(?:magnet|bitcoin|ethereum|litecoin|"
                        r"dogecoin|monero):\S+", re.I),
@@ -1393,6 +1406,14 @@ class RelayGuard:
             re.compile(r"[13][a-km-zA-HJ-NP-Z1-9]{25,34}"),
             re.compile(r"ln(?:bc|tb|bcrt)[0-9a-z]{20,}", re.I),
             re.compile(r"npub1[ac-hj-np-z02-9]{58}"),
+            # Other chains' whole-value payment addresses, again
+            # only distinctive shapes: Litecoin bech32, Cosmos
+            # bech32, XRP classic (r + base58), Monero standard
+            # (95-char base58 starting 4).
+            re.compile(r"ltc1[ac-hj-np-z02-9]{11,71}", re.I),
+            re.compile(r"cosmos1[ac-hj-np-z02-9]{38}"),
+            re.compile(r"r[1-9A-HJ-NP-Za-km-z]{24,34}"),
+            re.compile(r"4[1-9A-HJ-NP-Za-km-z]{94}"),
         )
         out = []
         for s in _iter_strings(args or {}):
