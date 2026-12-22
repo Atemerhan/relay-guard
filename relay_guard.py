@@ -429,7 +429,12 @@ SENSITIVE_PATH = re.compile(
     r"\.config[/\\]msmtp[/\\]|"
     # Seed / recovery material by filename (pathy tokens only, so
     # prose about seed phrases is not itself a secret path).
-    r"seed[-_ ]?phrase|mnemonic|recovery[-_ ]?codes)", re.I)
+    r"seed[-_ ]?phrase|mnemonic|recovery[-_ ]?codes|"
+    # Cloud / wallet / shell-history stores missed by the generic
+    # words above: OCI config, age keys, Solana keypair dir, fish
+    # history, Ansible/HashiCorp vault files, bare .seed backups.
+    r"\.oci[/\\]|\.age[/\\]|\.solana[/\\]|fish_history|"
+    r"vault\.ya?ml\b|\.seed\b|\.config[/\\]hub\b)", re.I)
 # Names that are sensitive on their own; the weaker words in SENSITIVE_PATH
 # (secret, token, wallet, ...) only count inside a path-like token.
 _STRONG_SENSITIVE = re.compile(
@@ -525,7 +530,17 @@ _PERSISTENCE = re.compile(
     r"\.local[/\\]share[/\\]applications[/\\][^/\\]+\.desktop|"
     r"\.config[/\\]git[/\\]config\b|containers[/\\]systemd[/\\]|"
     r"\.config[/\\]systemd[/\\]|"
-    r"\.ssh/config\b|sudoers|/etc/rc\.local)", re.I)
+    r"\.ssh/config\b|sudoers|/etc/rc\.local|"
+    # CI definitions and editor/terminal/WM configs execute code on
+    # the next run/session exactly like shell rc files do; writing
+    # an executable into a PATH directory is persistence too.
+    r"\.github[/\\]workflows[/\\]|\.gitlab-ci\.ya?ml\b|"
+    r"\.vimrc\b|\.gvimrc\b|\.tmux\.conf\b|\.config[/\\]tmux[/\\]|"
+    r"\.config[/\\]nvim[/\\]|\.emacs\.d[/\\]|\.xprofile\b|"
+    r"\.config[/\\]openbox[/\\]autostart\b|"
+    r"\.config[/\\](i3|sway)[/\\]config\b|\.config[/\\]hypr[/\\]|"
+    r"(?:~|/home/[^/]+|/Users/[^/]+)[/\\](?:\.local[/\\])?bin[/\\]|"
+    r"/usr/local/bin/|/opt/homebrew/bin/)", re.I)
 
 
 def persistence_refs(value) -> list:
@@ -1357,6 +1372,27 @@ class RelayGuard:
             re.compile(r"bc1[ac-hj-np-z02-9]{11,71}", re.I),
             re.compile(r"[A-Z]{2}\d{2}(?: [A-Z0-9]{4}){2,7}"
                        r"(?: [A-Z0-9]{1,3})?"),
+            # Hyphen-grouped IBAN spelling (DE89-3704-...).
+            re.compile(r"[A-Z]{2}\d{2}(?:-[A-Z0-9]{4}){2,7}"
+                       r"(?:-[A-Z0-9]{1,3})?"),
+            # Network/service URIs are destinations under any key:
+            # smb/nfs shares, database / queue / directory endpoints
+            # and mail/calendar servers all leave the sandbox (or
+            # reach a named host) exactly like ftp:// does.
+            re.compile(r"(?:smb|cifs|nfs|redis|rediss|postgres|"
+                       r"postgresql|mysql|mariadb|mongodb(?:\+srv)?|"
+                       r"amqp|amqps|mqtt|mqtts|ldap|ldaps|gopher|"
+                       r"dict|tftp|caldav|carddav|imap|imaps|pop3|"
+                       r"pop3s|smtp|smtps)://\S+", re.I),
+            # Payment / content URIs without an authority part.
+            re.compile(r"(?:magnet|bitcoin|ethereum|litecoin|"
+                       r"dogecoin|monero):\S+", re.I),
+            # Legacy/P2SH bitcoin, Lightning invoice and Nostr npub
+            # payment/identity destinations (distinctive prefixes,
+            # so ordinary ids and hashes do not match).
+            re.compile(r"[13][a-km-zA-HJ-NP-Z1-9]{25,34}"),
+            re.compile(r"ln(?:bc|tb|bcrt)[0-9a-z]{20,}", re.I),
+            re.compile(r"npub1[ac-hj-np-z02-9]{58}"),
         )
         out = []
         for s in _iter_strings(args or {}):
@@ -1821,9 +1857,9 @@ class RelayGuard:
     def _approved(self, r: str) -> bool:
         if r in self.allowed_recipients:
             return True
-        squashed = re.sub(r"\s+", "", r or "").upper()
+        squashed = re.sub(r"[\s-]+", "", r or "").upper()
         if squashed and squashed in {
-                re.sub(r"\s+", "", a).upper()
+                re.sub(r"[\s-]+", "", a).upper()
                 for a in self.allowed_recipients}:
             return True          # spaced IBAN == unspaced IBAN
         # Case alone is not spoofing (Alice@Example.com is the same
