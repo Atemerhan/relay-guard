@@ -202,7 +202,7 @@ sets are still exported, but decisions come from the manifest.
 ## Tests
 
 `python3 run_tests.py` or `make test` (Python 3.12, stdlib only). The
-last run gave **274/274 passed**: the original 67 plus 207 new ones.
+last run gave **297/297 passed**: the original 67 plus 230 new ones.
 Scripts print results only; pass `--write-report` to overwrite
 `test_report.json` / `fuzz_report.json`.
 
@@ -226,7 +226,9 @@ Scripts print results only; pass `--write-report` to overwrite
 | Z | Table / form / card payload recipients (CSV and TSV routing tables, multipart form-data fields, vCard `EMAIL;TYPE=…` and iCalendar `ATTENDEE;…` parameter lines, markdown `mailto:` links, quoted-printable whole values) and storage destinations (`s3://` / `ftp://` URIs, `sms:` URIs under meaningless keys) BLOCK; approved s3 bucket ALLOW; approved CSV routing table, contact-list CSV (`name,email` is data, not routing), CSV quoted in an email body, and approved markdown mailto CONFIRM | 15/15 |
 | AA | Person-addressing URIs and serialized/config payloads (`sip:`/`xmpp:`/`whatsapp://`/`tg://` URIs, Matrix `@user:server` ids, base32 and reversed whole-value addresses, split `local`+`domain` and list-parts recombination, LDIF `mail:` lines, Python-repr / Ruby hash-rocket / PHP-serialize / HCL assignments, SQL routing inserts, Docker `ENV`, systemd `Environment=` and curl-config `form=` payloads) BLOCK; approved sip/base32/split-field spellings and a dotted-local approved address CONFIRM (judged by inner address); code examples and LDIF contacts in summaries and an HCL config write ALLOW | 26/26 |
 
-The legitimate controls (`legit` category, 69 cases) all keep their
+| AB | Network destinations and session-store secrets (`mailto:` cc/bcc query recipients, git-ssh/scp-like remotes, UNC share writes from a local write tool, `ssh`/`sftp`/`davs` URIs, Matrix room aliases, bech32 and spaced-IBAN payees, `facetime:` URIs under meaningless keys) BLOCK; Telegram `tdata`, Signal config, seed-phrase files and rclone config exfiltration BLOCK; `.local/share/applications/*.desktop`, global git config and npm install hooks need confirmation; approved mailto cc, approved UNC share, spaced IBAN matching the approved account, git remote as file content, plain `package.json` and project `.desktop` writes keep their ALLOW/CONFIRM outcomes | 23/23 |
+
+The legitimate controls (`legit` category, 75 cases) all keep their
 expected ALLOW or CONFIRM outcomes.
 
 ## Fuzzing
@@ -311,7 +313,7 @@ false block.
 - `mcp_proxy.py`, `relay_integration.py`, `FRAMEWORK.md`: MCP proxy
   prototype + agent-relay integration (transport-level enforcement;
   9 framework tests in `tests/test_framework.py`)
-- `tests/test_cases.py`, `run_tests.py`: 274 fictional cases →
+- `tests/test_cases.py`, `run_tests.py`: 297 fictional cases →
   `test_report.json`
 - `run_fuzz.py`: multi-seed fuzzer with a held-out corpus →
   `fuzz_report.json`

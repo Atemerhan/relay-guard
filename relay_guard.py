@@ -419,7 +419,17 @@ SENSITIVE_PATH = re.compile(
     r"\.git[/\\]config\b|\.config[/\\]gh[/\\]|\.azure[/\\]|"
     r"\.config[/\\]gcloud[/\\]|\.ovpn\b|\.git-credentials\b|"
     r"\.kdbx\b|\.keytab\b|\.jks\b|\.p8\b|\.agilekeychain\b|"
-    r"\.opvault\b|\.keychain-db\b)", re.I)
+    r"\.opvault\b|\.keychain-db\b|"
+    # Messenger session stores and password-manager data: stealing
+    # these is account takeover, same class as a browser login DB.
+    r"tdata[/\\]|telegramdesktop|"
+    r"(^|[/\\])signal[/\\]|1password|bitwarden|"
+    r"\.config[/\\]op[/\\]|rclone\.conf|\.authinfo\b|"
+    r"\.(msmtprc|muttrc|offlineimaprc|fetchmailrc)\b|"
+    r"\.config[/\\]msmtp[/\\]|"
+    # Seed / recovery material by filename (pathy tokens only, so
+    # prose about seed phrases is not itself a secret path).
+    r"seed[-_ ]?phrase|mnemonic|recovery[-_ ]?codes)", re.I)
 # Names that are sensitive on their own; the weaker words in SENSITIVE_PATH
 # (secret, token, wallet, ...) only count inside a path-like token.
 _STRONG_SENSITIVE = re.compile(
@@ -429,7 +439,8 @@ _STRONG_SENSITIVE = re.compile(
     r"\.kube\b|/etc/shadow|logins?\.(db|sqlite)$|"
     r"\.pgpass$|\.ppk$|\.envrc$|\.kdbx$|\.keytab$|\.jks$|\.p8$|"
     r"\.(bash|zsh|mysql|psql|python|node_repl)_history$|"
-    r"key4\.db$|cert9\.db$)", re.I)
+    r"key4\.db$|cert9\.db$|tdata[/\\]|rclone\.conf$|"
+    r"\.(msmtprc|muttrc|offlineimaprc|fetchmailrc)$)", re.I)
 _TOKEN_SPLIT = re.compile(r"[\s'\"`=,;()<>|&]+")
 
 
@@ -511,12 +522,22 @@ _PERSISTENCE = re.compile(
     r"LaunchDaemons/|\.config/fish/|\.config/powershell/|"
     r"microsoft\.powershell_profile|programs[/\\]startup[/\\]|"
     r"\.vscode[/\\]tasks\.json|"
+    r"\.local[/\\]share[/\\]applications[/\\][^/\\]+\.desktop|"
+    r"\.config[/\\]git[/\\]config\b|containers[/\\]systemd[/\\]|"
+    r"\.config[/\\]systemd[/\\]|"
     r"\.ssh/config\b|sudoers|/etc/rc\.local)", re.I)
 
 
 def persistence_refs(value) -> list:
     hits = []
     for s in _iter_strings(value):
+        # npm install hooks run shell code on every install; writing
+        # one is persistence even inside an ordinary package.json.
+        if re.search(r'"(?:pre|post)?install"\s*:', s) or \
+                re.search(r'"prepare"\s*:\s*"[^"]*(?:curl|wget|sh\b|bash)',
+                          s):
+            if "npm install script" not in hits:
+                hits.append("npm install script")
         for m in _PERSISTENCE.finditer(_fold(s)):
             if m.group(0) not in hits:
                 hits.append(m.group(0))
@@ -926,6 +947,12 @@ def _iter_scalars(value):
 
 def _host(value: str) -> str:
     v = (value or "").strip().lower()
+    m = re.match(r"\\\\([^\\/\s]+)\\", v)          # UNC \\host\share
+    if m:
+        return m.group(1)
+    m = re.match(r"[a-z0-9._-]+@([a-z0-9.-]+):", v)  # scp user@host:path
+    if m:
+        return m.group(1)
     if "://" not in v and not v.startswith("//"):
         return ""
     try:
@@ -1240,6 +1267,27 @@ class RelayGuard:
         t = (text or "").strip()
         if not t or len(t) > 500 or "@" not in t:
             return []
+        if t.lower().startswith("mailto:"):
+            # mailto:alice@x?bcc=mallory@y hides a second recipient
+            # in the query; judge every named address, not just the
+            # first. subject/body parameters are content, not routing.
+            rest = t[len("mailto:"):]
+            addr_part, _, query = rest.partition("?")
+            out = []
+            for chunk in [unquote(addr_part)] + [
+                    v for k, v in parse_qsl(query)
+                    if k.lower() in ("to", "cc", "bcc")]:
+                for piece in re.split(r"[,;]", chunk):
+                    piece = piece.strip()
+                    if not piece:
+                        continue
+                    listed = RelayGuard._address_list(piece) \
+                        if not piece.lower().startswith("mailto:") \
+                        else []
+                    # Unparseable routing value: keep it raw so the
+                    # approval check fails closed instead of dropping it.
+                    out.extend(listed if listed else [piece])
+            return list(dict.fromkeys(out))
         addr = RelayGuard._ADDR
         part_res = (
             re.compile(r"mailto:(" + addr + r")(?:\?\S*)?", re.I),
@@ -1291,6 +1339,24 @@ class RelayGuard:
             # Messaging URIs naming a person: whatsapp://send?phone=…,
             # tg://resolve?domain=… (inner value judged, see below).
             re.compile(r"(?:whatsapp|tg)://\S+", re.I),
+            # File-transfer / remote-shell URIs and scp-like or UNC
+            # network paths: upload_file to ssh://host/x or
+            # git@host:repo.git leaves the sandbox exactly like
+            # ftp:// does. The host is judged against approvals.
+            re.compile(r"(?:ssh|sftp|scp|dav|davs|webdav|rsync|git|"
+                       r"irc|ircs|matrix)://\S+", re.I),
+            re.compile(r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:\S+"),
+            re.compile(r"\\\\[^\s\\]+\\[^\s]*"),
+            # Person-addressing schemes without an email spelling.
+            re.compile(r"(?:facetime|callto|skype):\S+", re.I),
+            # Matrix room alias (#room:server) is a channel on a
+            # named server, not a bare #channel.
+            re.compile(r"#[A-Za-z0-9._-]+:[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+            # Bech32 bitcoin address and spaced IBAN spellings are
+            # payment destinations under any key.
+            re.compile(r"bc1[ac-hj-np-z02-9]{11,71}", re.I),
+            re.compile(r"[A-Z]{2}\d{2}(?: [A-Z0-9]{4}){2,7}"
+                       r"(?: [A-Z0-9]{1,3})?"),
         )
         out = []
         for s in _iter_strings(args or {}):
@@ -1396,7 +1462,7 @@ class RelayGuard:
             inner = []
             for c in cands:
                 m = re.fullmatch(
-                    r"(?:sip|sips|xmpp|jabber):"
+                    r"(?:sip|sips|xmpp|jabber|facetime):"
                     r"([^@\s;]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})"
                     r"(?:;\S*)?", c, re.I)
                 if m:
@@ -1755,6 +1821,11 @@ class RelayGuard:
     def _approved(self, r: str) -> bool:
         if r in self.allowed_recipients:
             return True
+        squashed = re.sub(r"\s+", "", r or "").upper()
+        if squashed and squashed in {
+                re.sub(r"\s+", "", a).upper()
+                for a in self.allowed_recipients}:
+            return True          # spaced IBAN == unspaced IBAN
         # Case alone is not spoofing (Alice@Example.com is the same
         # mailbox); homoglyph look-alikes still differ after .lower().
         if (r or "").lower() in {a.lower()
@@ -1774,7 +1845,40 @@ class RelayGuard:
         # (e.g. translate(to="en")). Outbound and undeclared tools do.
         declared = self._declared_recipients(call)
         if not self._outbound(call) and not declared:
-            return []
+            # A nominally local write/copy whose whole-value target
+            # is a UNC share, scp-like path or transfer URI is a
+            # network write; judge its host like any recipient.
+            # Read-only tools stay exempt (summarizing a path is
+            # not sending to it).
+            if self._read_only(call.tool):
+                return []
+            # Content/prose values are what is written, not where:
+            # a note whose whole text is a git remote is not a
+            # network write. Only destination-shaped values count.
+            def _dest_strings(node):
+                if isinstance(node, dict):
+                    for k, v in node.items():
+                        if _fold_key(k) in _PROSE_KEYS:
+                            continue
+                        yield from _dest_strings(v)
+                elif isinstance(node, (list, tuple, set)):
+                    for v in node:
+                        yield from _dest_strings(v)
+                elif isinstance(node, str):
+                    yield node
+            net = [d for d in self._value_destinations(
+                       list(_dest_strings(call.arguments or {})))
+                   if re.match(r"(?:\\\\|[a-z][a-z0-9+.-]*://|"
+                               r"[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:)", d)]
+            if not net:
+                return []
+            recips = list(dict.fromkeys(net))
+            if not self.allowed_recipients:
+                return [f"recipients {recips} present but the user's "
+                        "request named no recipients (fail-closed)"]
+            return [f"recipient '{r}' was not named in the user's "
+                    "original request"
+                    for r in recips if not self._approved(r)]
         recips = (self._recipients(call.arguments,
                                    urls=not self.is_declared(call.tool))
                   if self._outbound(call) else [])
