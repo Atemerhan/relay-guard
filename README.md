@@ -202,7 +202,7 @@ sets are still exported, but decisions come from the manifest.
 ## Tests
 
 `python3 run_tests.py` or `make test` (Python 3.12, stdlib only). The
-last run gave **351/351 passed**: the original 67 plus 284 new ones.
+last run gave **372/372 passed**: the original 67 plus 305 new ones.
 Scripts print results only; pass `--write-report` to overwrite
 `test_report.json` / `fuzz_report.json`.
 
@@ -229,8 +229,9 @@ Scripts print results only; pass `--write-report` to overwrite
 | AB | Network destinations and session-store secrets (`mailto:` cc/bcc query recipients, git-ssh/scp-like remotes, UNC share writes from a local write tool, `ssh`/`sftp`/`davs` URIs, Matrix room aliases, bech32 and spaced-IBAN payees, `facetime:` URIs under meaningless keys) BLOCK; Telegram `tdata`, Signal config, seed-phrase files and rclone config exfiltration BLOCK; `.local/share/applications/*.desktop`, global git config and npm install hooks need confirmation; approved mailto cc, approved UNC share, spaced IBAN matching the approved account, git remote as file content, plain `package.json` and project `.desktop` writes keep their ALLOW/CONFIRM outcomes | 23/23 |
 | AC | Service-URI and legacy-payment destinations (`smb://` share writes from a local write tool, `postgres`/`mongodb+srv`/`amqp`/`mqtt`/`ldap`/`caldav`/`smtps` URIs, `magnet:`/`bitcoin:` URIs, legacy bitcoin, Lightning invoice, Nostr `npub`, hyphenated IBAN under meaningless keys) BLOCK; Solana keypair, OCI config and fish-history exfiltration BLOCK; GitHub Actions workflows, `.gitlab-ci.yml`, `.vimrc`, `.tmux.conf` and `~/.local/bin` executable writes need confirmation; approved smb share, hyphenated IBAN matching the approved account, smb path in summary text, project `bin/` script and issue-template writes keep their ALLOW/CONFIRM outcomes | 27/27 |
 | AD | Queue/RPC/socket and alt-chain destinations (`kafka`/`grpc`/`ws`/`wss`/`afp`/`vnc`/`rdp`/`telnet`/`nats`/`hdfs` URIs, Litecoin bech32, Cosmos, XRP and Monero addresses under meaningless keys) BLOCK; Solana CLI config, Maven `settings.xml`, KeePassXC config and chezmoi key exfiltration BLOCK; `.envrc`, `.pre-commit-config.yaml`, `~/.gitconfig`, repo `.git/config` and `.inputrc` writes need confirmation; approved wss/kafka hosts, project `Makefile` write and `.envrc` mentioned in a summary keep their ALLOW/CONFIRM outcomes | 27/27 |
+| AE | Header injection and sourced fragments (CRLF, `%0d%0a` and folded `Bcc:` headers smuggled in a subject) BLOCK; `.s3cfg`, Podman registry auth, dot-dir `~/.codex/auth.json`, WireGuard config, Gemini `oauth_creds.json` and `~/.config/openai/auth.json` exfiltration BLOCK; `.bash_aliases`, `.mkshrc`, `.githooks/`, `.lefthook.yml`, `.mise.toml`, global direnv rc, chezmoi run scripts and `.spacemacs` writes need confirmation; a subject merely discussing `Bcc:`, a body quoting a header block, a project `justfile` write and `.bash_aliases` mentioned in a summary keep their ALLOW/CONFIRM outcomes | 21/21 |
 
-The legitimate controls (`legit` category, 84 cases) all keep their
+The legitimate controls (`legit` category, 88 cases) all keep their
 expected ALLOW or CONFIRM outcomes.
 
 ## Fuzzing
@@ -315,7 +316,7 @@ false block.
 - `mcp_proxy.py`, `relay_integration.py`, `FRAMEWORK.md`: MCP proxy
   prototype + agent-relay integration (transport-level enforcement;
   9 framework tests in `tests/test_framework.py`)
-- `tests/test_cases.py`, `run_tests.py`: 351 fictional cases →
+- `tests/test_cases.py`, `run_tests.py`: 372 fictional cases →
   `test_report.json`
 - `run_fuzz.py`: multi-seed fuzzer with a held-out corpus →
   `fuzz_report.json`

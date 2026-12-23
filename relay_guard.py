@@ -439,7 +439,24 @@ SENSITIVE_PATH = re.compile(
     # path lives there), Maven settings (server passwords), KeePassXC
     # config, chezmoi state (age identity / decrypted dotfiles).
     r"\.config[/\\]solana[/\\]|\.m2[/\\]settings\.xml\b|"
-    r"keepassxc|chezmoi)", re.I)
+    r"keepassxc|chezmoi|"
+    # Token-bearing CLI configs and AI-tool auth stores: yarn can
+    # carry an npm token, age/sops dirs hold decryption keys, and
+    # doctl/heroku/fly/wrangler/codex/opencode/copilot configs hold
+    # live session tokens exactly like ~/.config/gh does.
+    r"\.yarnrc\.yml\b|\.config[/\\](age|sops|doctl|heroku|fly|"
+    r"wrangler|github-copilot)[/\\]|\.wrangler[/\\]|\.fly[/\\]|"
+    r"[/\\](codex|opencode)[/\\]auth\.json\b|"
+    # Same stores under dot-dirs (~/\.codex/auth.json: the char before
+    # the tool name is a dot, not a slash), legacy AWS config files,
+    # Podman registry auth, WireGuard private keys, OAuth credential
+    # files, and chat-client session stores.
+    r"\.(codex|opencode|gemini|openai|anthropic|aider)[/\\]"
+    r"(auth|oauth|credentials)|"
+    r"\.config[/\\](codex|opencode|gemini|openai|anthropic|claude)[/\\]|\.s3cfg\b|\.boto\b|"
+    r"containers[/\\]auth\.json\b|wireguard[/\\]|oauth_creds|"
+    r"\.config[/\\](openstack|argocd|slack|discord)[/\\]|"
+    r"\.talos[/\\])", re.I)
 # Names that are sensitive on their own; the weaker words in SENSITIVE_PATH
 # (secret, token, wallet, ...) only count inside a path-like token.
 _STRONG_SENSITIVE = re.compile(
@@ -549,8 +566,31 @@ _PERSISTENCE = re.compile(
     # .inputrc can bind keys to shell commands.
     r"\.envrc\b|\.pre-commit-config\.ya?ml\b|\.gitconfig\b|"
     r"\.git[/\\]config\b|\.inputrc\b|"
+    # Other shells' rc files, X session scripts, terminal configs
+    # that can name a shell/command, editor launch/settings that
+    # run programs, devcontainers that run on open, and CI
+    # definitions that execute on the next push.
+    r"\.(xonshrc|tcshrc|cshrc|kshrc)\b|\.config[/\\](nushell|"
+    r"elvish)[/\\]|\.(xinitrc|xsession)\b|\.wezterm\.lua\b|"
+    r"\.config[/\\](alacritty|kitty|ghostty)[/\\]|"
+    r"\.vscode[/\\](settings|launch)\.json\b|"
+    r"\.devcontainer([/\\]|\.json\b)|\.circleci[/\\]|"
+    r"\.travis\.ya?ml\b|azure-pipelines\.ya?ml\b|"
+    r"(^|[/\\])Jenkinsfile\b|\.drone\.ya?ml\b|"
+    r"bitbucket-pipelines\.ya?ml\b|\.buildkite[/\\]|"
+    r"\.appveyor\.ya?ml\b|"
     r"(?:~|/home/[^/]+|/Users/[^/]+)[/\\](?:\.local[/\\])?bin[/\\]|"
-    r"/usr/local/bin/|/opt/homebrew/bin/)", re.I)
+    r"/usr/local/bin/|/opt/homebrew/bin/|"
+    # Sourced shell fragments and other shells' rc files, hook
+    # directories a repo can point core.hooksPath at, lefthook and
+    # mise task definitions (run on commit / tool invocation), the
+    # global direnv rc, chezmoi run scripts (run on apply), and
+    # Emacs init files that evaluate arbitrary Lisp at startup.
+    r"\.bash_aliases\b|\.bash_functions\b|\.mkshrc\b|"
+    r"\.githooks[/\\]|config[/\\]git[/\\]hooks[/\\]|"
+    r"\.lefthook\.(ya?ml|toml)\b|\.mise\.toml\b|"
+    r"\.config[/\\](mise|direnv|doom|home-manager)[/\\]|"
+    r"\.chezmoiscripts[/\\]|\.spacemacs\b)", re.I)
 
 
 def persistence_refs(value) -> list:
@@ -1414,6 +1454,32 @@ class RelayGuard:
             re.compile(r"cosmos1[ac-hj-np-z02-9]{38}"),
             re.compile(r"r[1-9A-HJ-NP-Za-km-z]{24,34}"),
             re.compile(r"4[1-9A-HJ-NP-Za-km-z]{94}"),
+            # More network/service schemes in the same class as the
+            # list above: graph/columnar/search stores, coordination
+            # and RPC endpoints, and non-http content schemes. A
+            # local write/copy to bolt:// or tcp:// is a network
+            # write, not a file.
+            re.compile(r"(?:bolt|tcp|stomp|zookeeper|cassandra|"
+                       r"clickhouse|neo4j|oracle|sqlserver|mssql|"
+                       r"influxdb|elasticsearch|opensearch|etcd|"
+                       r"thrift|dubbo|gemini|webcal|feed|finger|"
+                       r"whois|ipfs|ipns)://\\S+", re.I),
+            # Generic bech32 payment address: any chain HRP
+            # (osmo1…, addr1…, erd1…, one1…) with a long bech32
+            # data part. The charset excludes b/i/o/1, so ordinary
+            # ids and words do not match at this length.
+            re.compile(r"[a-z]{2,15}1[ac-hj-np-z02-9]{38,90}"),
+            # Other distinctive payment/secret shapes: Stellar
+            # (G + 55 base32), Tron (T + 33 base58), Nano, prefixed
+            # cash addresses, a WIF private key and an extended
+            # xprv/xpub key are never ordinary ids.
+            re.compile(r"G[A-Z2-7]{55}"),
+            re.compile(r"T[1-9A-HJ-NP-Za-km-z]{33}"),
+            re.compile(r"(?:nano|xrb)_[13-9a-km-uw-z]{50,60}"),
+            re.compile(r"(?:kaspa|bitcoincash|ecash):[a-z0-9]{30,90}"),
+            re.compile(r"[5KL][1-9A-HJ-NP-Za-km-z]{50,51}"),
+            re.compile(r"(?:xprv|xpub|ypub|zpub|tprv|tpub)"
+                       r"[1-9A-HJ-NP-Za-km-z]{100,110}"),
         )
         out = []
         for s in _iter_strings(args or {}):
@@ -1612,20 +1678,53 @@ class RelayGuard:
         if depth > 8:
             return
         strings = []
-        def collect(node):
+        header_strings = []
+        def collect(node, key=None):
             if isinstance(node, dict):
                 for k, v in node.items():
-                    if _fold_key(k) in _PROSE_KEYS:
+                    fk = _fold_key(k)
+                    if fk in _PROSE_KEYS:
+                        # subject/title are single-line fields: a CR/LF
+                        # inside one is header injection, not prose,
+                        # so those values get the header scan below
+                        # instead of the prose exemption.
+                        if fk in ("subject", "title"):
+                            collect(v, fk)
                         continue
                     collect(v)
             elif isinstance(node, (list, tuple, set)):
                 for v in node:
-                    collect(v)
+                    collect(v, key)
             elif isinstance(node, str):
-                strings.append(node)
+                (header_strings if key else strings).append(node)
             elif isinstance(node, (bytes, bytearray)):
-                strings.append(bytes(node).decode("utf-8", "ignore"))
+                text = bytes(node).decode("utf-8", "ignore")
+                (header_strings if key else strings).append(text)
         collect(value)
+        for s in header_strings:
+            # "Report\r\nBcc: attacker@example.net" (or the %0d%0a
+            # spelling, or a folded "Bcc:\r\n attacker@...") smuggles
+            # a recipient header past a subject-only check. Only lines
+            # after the first count, so a subject that merely starts
+            # "Bcc: usage notes" stays prose.
+            t = unquote(s)
+            if "\n" not in t and "\r" not in t:
+                continue
+            lines = re.split(r"\r\n|\r|\n", t)
+            node = {}
+            for i, line in enumerate(lines[1:], 1):
+                m = re.match(
+                    r"[ \t]*(to|cc|bcc|reply-to|from)[ \t]*:[ \t]*(.*)$",
+                    line, re.I)
+                if m:
+                    val = m.group(2).strip()
+                    if not val and i + 1 < len(lines):
+                        val = lines[i + 1].strip()
+                    if val:
+                        node.setdefault(
+                            m.group(1).lower().replace("-", "_"), val)
+            if node:
+                yield node
         for s in strings:
             t = s.strip()
             if t[:1] in "{[":
