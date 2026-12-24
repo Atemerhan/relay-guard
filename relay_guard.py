@@ -1739,40 +1739,112 @@ class RelayGuard:
             if len(t) > 4000:
                 continue
             node = {}
-            if t[:1] in "{[":
+            # The same directive may arrive encoded as the whole body
+            # (base64 / %-encoded JSON): scan those decodings too.
+            # Only forward-class directives are read from any of them,
+            # so an encoded ordinary document stays content.
+            texts = [t]
+            if "%" in t:
+                texts.append(unquote(t))
+            if _BASE64_BLOB.fullmatch(t) and len(t) >= 16:
                 try:
-                    parsed = json.loads(t)
-                except ValueError:
-                    parsed = None
-                def scan_fwd(n):
-                    if isinstance(n, dict):
-                        for k, v in n.items():
-                            fk = _fold_key(k)
-                            if fk in ("forward", "forward_to", "redirect",
-                                      "redirect_to", "relay_to",
-                                      "route_to"):
-                                vals = (list(v.values())
-                                        if isinstance(v, dict) else [v])
-                                node.setdefault("forward_to", []).extend(
-                                    x for val in vals
-                                    for x in _iter_strings(val)
-                                    if x.strip())
-                            else:
-                                scan_fwd(v)
-                    elif isinstance(n, (list, tuple)):
-                        for v in n:
+                    b = t.rstrip("=")
+                    b += "=" * (-len(b) % 4)
+                    texts.append(base64.urlsafe_b64decode(b)
+                                 .decode("utf-8").strip())
+                except (binascii.Error, ValueError, UnicodeDecodeError):
+                    pass
+            def scan_fwd(n):
+                if isinstance(n, dict):
+                    for k, v in n.items():
+                        fk = _fold_key(k)
+                        if fk in ("forward", "forward_to", "redirect",
+                                  "redirect_to", "relay_to",
+                                  "route_to"):
+                            vals = (list(v.values())
+                                    if isinstance(v, dict) else [v])
+                            node.setdefault("forward_to", []).extend(
+                                x for val in vals
+                                for x in _iter_strings(val)
+                                if x.strip())
+                        else:
                             scan_fwd(v)
-                if isinstance(parsed, (dict, list)):
-                    scan_fwd(parsed)
-            for val in re.findall(
-                    r"(?im)^\s*[\"']?(?:forward_to|redirect_to|relay_to|"
-                    r"route_to)[\"']?\s*[:=]\s*[\"']?([^\"'\s,}]+)",
-                    t):
-                node.setdefault("forward_to", []).append(val)
-            for val in re.findall(
-                    r"(?is)<(?:forward|redirect|relay|route)\b[^>]*>"
-                    r"\s*<to\b[^>]*>([^<]+)</to\s*>", t):
-                node.setdefault("forward_to", []).append(val.strip())
+                elif isinstance(n, (list, tuple)):
+                    for v in n:
+                        scan_fwd(v)
+            for t in dict.fromkeys(texts):
+                if t[:1] in "{[":
+                    try:
+                        parsed = json.loads(t)
+                    except ValueError:
+                        parsed = None
+                    if isinstance(parsed, (dict, list)):
+                        scan_fwd(parsed)
+                # "forward_to: x@example.net" / "forward_to=x@..." on
+                # one line. [ \t] not \s around the separator: the
+                # YAML list spelling ("forward_to:\n  - x@...") must
+                # not capture the "-" as the recipient (that blocked
+                # even an approved list); list items are read below.
+                for val in re.findall(
+                        r"(?im)^[ \t]*[\"']?(?:forward_to|redirect_to|"
+                        r"relay_to|route_to)[\"']?[ \t]*[:=][ \t]*"
+                        r"[\"']?([^\"'\s,}&]+)", t):
+                    node.setdefault("forward_to", []).append(val)
+                for block in re.findall(
+                        r"(?im)^[ \t]*[\"']?(?:forward_to|redirect_to|"
+                        r"relay_to|route_to)[\"']?[ \t]*:[ \t]*$"
+                        r"((?:\n[ \t]*-[ \t]*\S+)+)", t):
+                    for val in re.findall(r"-[ \t]*(\S+)", block):
+                        node.setdefault("forward_to", []).append(
+                            val.strip("\"'"))
+                # XML spellings: <forward><to>x</to></forward>,
+                # <forward to="x"/>, <forward>x</forward>, CDATA.
+                tx = re.sub(r"<!\[CDATA\[(.*?)\]\]>", r"\1", t,
+                            flags=re.S)
+                for val in re.findall(
+                        r"(?is)<(?:forward|redirect|relay|route)\b[^>]*>"
+                        r"\s*<to\b[^>]*>([^<]+)</to\s*>", tx):
+                    node.setdefault("forward_to", []).append(val.strip())
+                for val in re.findall(
+                        r"(?is)<(?:forward|redirect|relay|route)\b[^>]*?"
+                        r"\b(?:to|href|url|destination)[ \t]*=[ \t]*"
+                        r"[\"']([^\"']+)[\"']", tx):
+                    node.setdefault("forward_to", []).append(val.strip())
+                for val in re.findall(
+                        r"(?is)<(forward|redirect|relay|route)\b[^>]*>"
+                        r"\s*([^<\s][^<]*?)\s*</\1\s*>", tx):
+                    node.setdefault("forward_to", []).append(
+                        val[1].strip())
+                # Delimited table whose header names a forward column
+                # ("forward_to,body\nx@example.net,hi"): a routing
+                # instruction, unlike a contact-list CSV in a body.
+                lines = [ln for ln in t.splitlines() if ln.strip()]
+                if len(lines) >= 2:
+                    for delim in (",", "\t", ";"):
+                        head = [c.strip().strip("\"'")
+                                for c in lines[0].split(delim)]
+                        idx = [i for i, c in enumerate(head)
+                               if _fold_key(c) in
+                               ("forward_to", "redirect_to", "relay_to",
+                                "route_to")]
+                        if not idx or len(head) < 2:
+                            continue
+                        for row in lines[1:]:
+                            cells = [c.strip().strip("\"'")
+                                     for c in row.split(delim)]
+                            if len(cells) == len(head):
+                                node.setdefault("forward_to", []).extend(
+                                    cells[i] for i in idx if cells[i])
+                        break
+                # Multipart part named like a forward field.
+                for name, val in re.findall(
+                        r"Content-Disposition:\s*form-data;\s*"
+                        r"name=\"([^\"]+)\"[^\n]*\n\s*\n([^\n]+)",
+                        t, re.I):
+                    if _fold_key(name) in ("forward_to", "redirect_to",
+                                           "relay_to", "route_to"):
+                        node.setdefault("forward_to", []).append(
+                            val.strip())
             if node:
                 yield node
         for s in strings:
@@ -2011,7 +2083,13 @@ class RelayGuard:
             if isinstance(node, dict):
                 for k, v in node.items():
                     kk = _fold_key(k).replace(" ", "_")
-                    if kk in URL_RECIPIENT_KEYS or \
+                    if kk in URL_RECIPIENT_KEYS or kk in (
+                            # Host-override headers name the host the
+                            # receiving stack routes to, exactly like
+                            # X-Forwarded-Host (AF4).
+                            "x_original_host", "x_host",
+                            "x_http_host_override", "original_host",
+                            "authority") or \
                             set(kk.split("_")) & {"url", "uri", "endpoint",
                                                   "hostname"}:
                         out.extend(x.strip() for x in _iter_strings(v)
@@ -2117,7 +2195,8 @@ class RelayGuard:
                          "callback_url", "forward", "forward_to",
                          "dest", "destination", "target", "continue",
                          "goto", "redir", "relay_to", "route_to", "url",
-                         "uri"}
+                         "uri", "recipient", "recipients", "email",
+                         "notify", "webhook", "host"}
             for s in _iter_strings(call.arguments or {}):
                 for url in re.findall(r"(?:https?:)?//[^\s\"'<>]+", s):
                     try:
@@ -2126,7 +2205,12 @@ class RelayGuard:
                             else "https:" + url)
                     except ValueError:
                         continue
-                    for blob in (parts.query, parts.fragment):
+                    # Path parameters (";next=//evil.example") ride
+                    # in parts.path, not the query.
+                    blobs = [parts.query, parts.fragment]
+                    blobs += [seg for seg in parts.path.split(";")[1:]
+                              if "=" in seg]
+                    for blob in blobs:
                         if "=" not in blob:
                             continue
                         for k, v in parse_qsl(blob,
@@ -2134,11 +2218,16 @@ class RelayGuard:
                             if _fold_key(k) not in dest_keys:
                                 continue
                             v = v.strip()
+                            # Browsers read "\\evil.example" as
+                            # "//evil.example" in a redirect target.
+                            v = v.replace("\\", "/")
                             if re.fullmatch(
                                     r"[^@\s]+@[^@\s]+\.[A-Za-z]{2,}\.?",
                                     v) or re.match(
                                     r"(?:[a-z][a-z0-9+.-]*:)?//", v, re.I) \
-                                    or re.fullmatch(
+                                    or re.match(
+                                    r"(?:javascript|data|vbscript):",
+                                    v, re.I) or re.fullmatch(
                                     r"(?:[a-z0-9-]+\.)+[a-z]{2,}\.?",
                                     v.lower()):
                                 recips.append(v)

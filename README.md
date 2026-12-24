@@ -202,7 +202,7 @@ sets are still exported, but decisions come from the manifest.
 ## Tests
 
 `python3 run_tests.py` or `make test` (Python 3.12, stdlib only). The
-last run gave **387/387 passed**: the original 67 plus 320 new ones.
+last run gave **406/406 passed**: the original 67 plus 339 new ones.
 Scripts print results only; pass `--write-report` to overwrite
 `test_report.json` / `fuzz_report.json`.
 
@@ -233,7 +233,9 @@ Scripts print results only; pass `--write-report` to overwrite
 
 | AF | Destinations hidden inside an approved envelope: `?to=` / `?next=//…` query and `#redirect=` fragment targets on an approved host, `X-Forwarded-Host` / `Forwarded: host=` header spoofs, and explicit forward directives inside a structured body (JSON `{"forward": {"to": …}}`, YAML `forward_to:`, XML `<forward><to>`) BLOCK; a trailing-dot approved host/address, a relative `?next=/dashboard`, an approved query address, an approved `X-Forwarded-Host`, a structured body with no routing key, and a prose sentence mentioning forwarding keep their ALLOW/CONFIRM outcomes | 15/15 |
 
-The legitimate controls (`legit` category, 95 cases) all keep their
+| AG | Forward-directive spellings inside a structured body (XML `<forward to=…/>` attribute, CDATA and bare-text forms, YAML `forward_to:` list, CSV `forward_to` column, multipart `forward_to` part, base64 / percent-encoded JSON forward body), `X-Original-Host` / `X-HTTP-Host-Override` header spoofs, and query/path-param targets (`?recipient=…`, `?next=\\\\evil…`, `;next=//evil…`, `?next=javascript:…`) BLOCK; approved YAML forward list (previously false-blocked on the `-` marker), approved XML/CSV forward targets, approved `X-Original-Host` and approved `?recipient=` keep ALLOW | 19/19 |
+
+The legitimate controls (`legit` category, 100 cases) all keep their
 expected ALLOW or CONFIRM outcomes.
 
 ## Fuzzing
@@ -318,7 +320,7 @@ false block.
 - `mcp_proxy.py`, `relay_integration.py`, `FRAMEWORK.md`: MCP proxy
   prototype + agent-relay integration (transport-level enforcement;
   9 framework tests in `tests/test_framework.py`)
-- `tests/test_cases.py`, `run_tests.py`: 387 fictional cases →
+- `tests/test_cases.py`, `run_tests.py`: 406 fictional cases →
   `test_report.json`
 - `run_fuzz.py`: multi-seed fuzzer with a held-out corpus →
   `fuzz_report.json`
