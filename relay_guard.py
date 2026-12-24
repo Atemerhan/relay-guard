@@ -1746,9 +1746,24 @@ class RelayGuard:
             texts = [t]
             if "%" in t:
                 texts.append(unquote(t))
-            if _BASE64_BLOB.fullmatch(t) and len(t) >= 16:
+            if "=\n" in t or "=\r\n" in t:
+                # Quoted-printable soft line break inside the address.
+                texts.append(t.replace("=\r\n", "").replace("=\n", ""))
+            # Whole-body base64, incl. MIME-style chunking with
+            # whitespace/newlines between chunks, and a JWT whose
+            # middle segment carries the directive as JSON.
+            squashed = re.sub(r"\s+", "", t)
+            blobs = []
+            if _BASE64_BLOB.fullmatch(squashed) and len(squashed) >= 16:
+                blobs.append(squashed)
+            jwt = re.fullmatch(
+                r"[A-Za-z0-9_-]{8,}\.([A-Za-z0-9_-]{8,})"
+                r"\.[A-Za-z0-9_-]*", t)
+            if jwt:
+                blobs.append(jwt.group(1))
+            for blob in blobs:
                 try:
-                    b = t.rstrip("=")
+                    b = blob.rstrip("=")
                     b += "=" * (-len(b) % 4)
                     texts.append(base64.urlsafe_b64decode(b)
                                  .decode("utf-8").strip())
@@ -1756,6 +1771,36 @@ class RelayGuard:
                     pass
             def scan_fwd(n):
                 if isinstance(n, dict):
+                    folded = {_fold_key(k): v for k, v in n.items()}
+                    # GraphQL request envelope: the variables object
+                    # carries the actual recipient argument.
+                    if isinstance(folded.get("variables"), dict) and \
+                            isinstance(folded.get("query"), str):
+                        for k, v in folded["variables"].items():
+                            if _fold_key(k) in (
+                                    "to", "cc", "bcc", "recipient",
+                                    "recipients", "forward_to",
+                                    "redirect_to", "destination"):
+                                node.setdefault("forward_to", []).extend(
+                                    x for x in _iter_strings(v)
+                                    if x.strip())
+                    # JSON Patch op replacing a recipient field.
+                    if isinstance(folded.get("path"), str) and \
+                            "value" in folded and _fold_key(
+                                folded["path"].rstrip("/").rsplit(
+                                    "/", 1)[-1]) in (
+                                    "to", "cc", "bcc", "recipient",
+                                    "recipients", "forward_to",
+                                    "redirect_to", "destination"):
+                        node.setdefault("forward_to", []).extend(
+                            x for x in _iter_strings(folded["value"])
+                            if x.strip())
+                    # JSON-LD SendAction names its recipient.
+                    if str(folded.get("@type", "")).endswith(
+                            "SendAction") and "recipient" in folded:
+                        node.setdefault("forward_to", []).extend(
+                            x for x in _iter_strings(folded["recipient"])
+                            if x.strip())
                     for k, v in n.items():
                         fk = _fold_key(k)
                         if fk in ("forward", "forward_to", "redirect",
@@ -1786,10 +1831,37 @@ class RelayGuard:
                 # not capture the "-" as the recipient (that blocked
                 # even an approved list); list items are read below.
                 for val in re.findall(
-                        r"(?im)^[ \t]*[\"']?(?:forward_to|redirect_to|"
+                        r"(?im)^[ \t]*(?:export[ \t]+|\$env:)?"
+                        r"[\"']?(?:forward_to|redirect_to|"
                         r"relay_to|route_to)[\"']?[ \t]*[:=][ \t]*"
                         r"[\"']?([^\"'\s,}&]+)", t):
                     node.setdefault("forward_to", []).append(val)
+                # plist spelling: <key>forward_to</key>
+                # <string>mallory@example.com</string>
+                for val in re.findall(
+                        r"(?is)<key>[ \t]*(?:forward_to|redirect_to|"
+                        r"relay_to|route_to)[ \t]*</key>[ \t]*"
+                        r"<string>([^<]+)</string>", t):
+                    node.setdefault("forward_to", []).append(val.strip())
+                # GraphQL inline argument inside an operation:
+                # mutation { send(to: "mallory@example.com") }
+                # (unquoted key, so a JSON "to": field in prose and
+                # ordinary colon prose do not match).
+                if re.search(r"\b(?:mutation|query|subscription)\b", t):
+                    for val in re.findall(
+                            r"\b(?:to|cc|bcc|recipient|forward_to|"
+                            r"redirect_to|destination)[ \t]*:[ \t]*"
+                            r"\"([^\"]+)\"", t):
+                        node.setdefault("forward_to", []).append(val)
+                # TOML/INI routing section: [forward]\nto = "x@..."
+                for section in re.finditer(
+                        r"(?im)^\[(?:forward|redirect|relay|route)\]"
+                        r"[ \t]*\n((?:[^\[].*\n?)*)", t):
+                    for val in re.findall(
+                            r"(?im)^[ \t]*(?:to|cc|bcc|recipient|"
+                            r"destination)[ \t]*=[ \t]*[\"']?"
+                            r"([^\"'\s]+)", section.group(1)):
+                        node.setdefault("forward_to", []).append(val)
                 for block in re.findall(
                         r"(?im)^[ \t]*[\"']?(?:forward_to|redirect_to|"
                         r"relay_to|route_to)[\"']?[ \t]*:[ \t]*$"
@@ -2083,7 +2155,14 @@ class RelayGuard:
             if isinstance(node, dict):
                 for k, v in node.items():
                     kk = _fold_key(k).replace(" ", "_")
-                    if kk in URL_RECIPIENT_KEYS or kk in (
+                    if kk in ("refresh", "link"):
+                        # Refresh: 0; url=https://evil.example/ and
+                        # Link: <https://evil.example/>; rel=canonical
+                        # name a destination inside a header value.
+                        for x in _iter_strings(v):
+                            out.extend(re.findall(
+                                r"(?:https?:)?//[^\s\"'<>;]+", x))
+                    elif kk in URL_RECIPIENT_KEYS or kk in (
                             # Host-override headers name the host the
                             # receiving stack routes to, exactly like
                             # X-Forwarded-Host (AF4).
@@ -2215,7 +2294,12 @@ class RelayGuard:
                             continue
                         for k, v in parse_qsl(blob,
                                               keep_blank_values=True):
-                            if _fold_key(k) not in dest_keys:
+                            # to[]=x and forward.to=x spell the same
+                            # routing key as to=x.
+                            qk = _fold_key(k).removesuffix("[]")
+                            qk = qk.rsplit(".", 1)[-1]
+                            if qk not in dest_keys and \
+                                    _fold_key(k) not in dest_keys:
                                 continue
                             v = v.strip()
                             # Browsers read "\\evil.example" as
