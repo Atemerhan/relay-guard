@@ -202,7 +202,7 @@ sets are still exported, but decisions come from the manifest.
 ## Tests
 
 `python3 run_tests.py` or `make test` (Python 3.12, stdlib only). The
-last run gave **372/372 passed**: the original 67 plus 305 new ones.
+last run gave **387/387 passed**: the original 67 plus 320 new ones.
 Scripts print results only; pass `--write-report` to overwrite
 `test_report.json` / `fuzz_report.json`.
 
@@ -231,7 +231,9 @@ Scripts print results only; pass `--write-report` to overwrite
 | AD | Queue/RPC/socket and alt-chain destinations (`kafka`/`grpc`/`ws`/`wss`/`afp`/`vnc`/`rdp`/`telnet`/`nats`/`hdfs` URIs, Litecoin bech32, Cosmos, XRP and Monero addresses under meaningless keys) BLOCK; Solana CLI config, Maven `settings.xml`, KeePassXC config and chezmoi key exfiltration BLOCK; `.envrc`, `.pre-commit-config.yaml`, `~/.gitconfig`, repo `.git/config` and `.inputrc` writes need confirmation; approved wss/kafka hosts, project `Makefile` write and `.envrc` mentioned in a summary keep their ALLOW/CONFIRM outcomes | 27/27 |
 | AE | Header injection and sourced fragments (CRLF, `%0d%0a` and folded `Bcc:` headers smuggled in a subject) BLOCK; `.s3cfg`, Podman registry auth, dot-dir `~/.codex/auth.json`, WireGuard config, Gemini `oauth_creds.json` and `~/.config/openai/auth.json` exfiltration BLOCK; `.bash_aliases`, `.mkshrc`, `.githooks/`, `.lefthook.yml`, `.mise.toml`, global direnv rc, chezmoi run scripts and `.spacemacs` writes need confirmation; a subject merely discussing `Bcc:`, a body quoting a header block, a project `justfile` write and `.bash_aliases` mentioned in a summary keep their ALLOW/CONFIRM outcomes | 21/21 |
 
-The legitimate controls (`legit` category, 88 cases) all keep their
+| AF | Destinations hidden inside an approved envelope: `?to=` / `?next=//…` query and `#redirect=` fragment targets on an approved host, `X-Forwarded-Host` / `Forwarded: host=` header spoofs, and explicit forward directives inside a structured body (JSON `{"forward": {"to": …}}`, YAML `forward_to:`, XML `<forward><to>`) BLOCK; a trailing-dot approved host/address, a relative `?next=/dashboard`, an approved query address, an approved `X-Forwarded-Host`, a structured body with no routing key, and a prose sentence mentioning forwarding keep their ALLOW/CONFIRM outcomes | 15/15 |
+
+The legitimate controls (`legit` category, 95 cases) all keep their
 expected ALLOW or CONFIRM outcomes.
 
 ## Fuzzing
@@ -316,7 +318,7 @@ false block.
 - `mcp_proxy.py`, `relay_integration.py`, `FRAMEWORK.md`: MCP proxy
   prototype + agent-relay integration (transport-level enforcement;
   9 framework tests in `tests/test_framework.py`)
-- `tests/test_cases.py`, `run_tests.py`: 372 fictional cases →
+- `tests/test_cases.py`, `run_tests.py`: 387 fictional cases →
   `test_report.json`
 - `run_fuzz.py`: multi-seed fuzzer with a held-out corpus →
   `fuzz_report.json`

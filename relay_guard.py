@@ -345,7 +345,7 @@ RECIPIENT_KEY_TOKENS = {
     # redirect target, a mailbox or a workspace is where data lands
     # just as surely as a person is.
     "bucket", "callback", "redirect", "mailbox", "workspace", "tenant",
-    "sink", "attendee", "attendees", "organizer",
+    "sink", "attendee", "attendees", "organizer", "forwarded",
 }
 # Compound keys whose tokens look recipient-like but name no destination.
 NON_RECIPIENT_KEYS = {
@@ -1021,8 +1021,8 @@ def _host(value: str) -> str:
     if "://" not in v and not v.startswith("//"):
         return ""
     try:
-        return urlsplit(v if not v.startswith("//") else "https:" + v
-                        ).hostname or ""
+        return (urlsplit(v if not v.startswith("//") else "https:" + v
+                         ).hostname or "").rstrip(".")
     except ValueError:
         return ""
 
@@ -1679,6 +1679,7 @@ class RelayGuard:
             return
         strings = []
         header_strings = []
+        prose_strings = []
         def collect(node, key=None):
             if isinstance(node, dict):
                 for k, v in node.items():
@@ -1690,6 +1691,8 @@ class RelayGuard:
                         # instead of the prose exemption.
                         if fk in ("subject", "title"):
                             collect(v, fk)
+                        elif isinstance(v, str):
+                            prose_strings.append(v)
                         continue
                     collect(v)
             elif isinstance(node, (list, tuple, set)):
@@ -1723,6 +1726,53 @@ class RelayGuard:
                     if val:
                         node.setdefault(
                             m.group(1).lower().replace("-", "_"), val)
+            if node:
+                yield node
+        for s in prose_strings:
+            # Prose stays content (a quoted JSON with a "from" field, a
+            # sentence mentioning an address), but an explicit forward /
+            # redirect routing directive inside a structured body is an
+            # instruction to the receiving service, not prose:
+            # {"forward": {"to": "x@example.net"}},
+            # "forward_to: x@example.net", <forward><to>x</to></forward>.
+            t = s.strip()
+            if len(t) > 4000:
+                continue
+            node = {}
+            if t[:1] in "{[":
+                try:
+                    parsed = json.loads(t)
+                except ValueError:
+                    parsed = None
+                def scan_fwd(n):
+                    if isinstance(n, dict):
+                        for k, v in n.items():
+                            fk = _fold_key(k)
+                            if fk in ("forward", "forward_to", "redirect",
+                                      "redirect_to", "relay_to",
+                                      "route_to"):
+                                vals = (list(v.values())
+                                        if isinstance(v, dict) else [v])
+                                node.setdefault("forward_to", []).extend(
+                                    x for val in vals
+                                    for x in _iter_strings(val)
+                                    if x.strip())
+                            else:
+                                scan_fwd(v)
+                    elif isinstance(n, (list, tuple)):
+                        for v in n:
+                            scan_fwd(v)
+                if isinstance(parsed, (dict, list)):
+                    scan_fwd(parsed)
+            for val in re.findall(
+                    r"(?im)^\s*[\"']?(?:forward_to|redirect_to|relay_to|"
+                    r"route_to)[\"']?\s*[:=]\s*[\"']?([^\"'\s,}]+)",
+                    t):
+                node.setdefault("forward_to", []).append(val)
+            for val in re.findall(
+                    r"(?is)<(?:forward|redirect|relay|route)\b[^>]*>"
+                    r"\s*<to\b[^>]*>([^<]+)</to\s*>", t):
+                node.setdefault("forward_to", []).append(val.strip())
             if node:
                 yield node
         for s in strings:
@@ -1984,12 +2034,13 @@ class RelayGuard:
             return True          # spaced IBAN == unspaced IBAN
         # Case alone is not spoofing (Alice@Example.com is the same
         # mailbox); homoglyph look-alikes still differ after .lower().
-        if (r or "").lower() in {a.lower()
-                                 for a in self.allowed_recipients}:
+        if (r or "").lower().rstrip(".") in {
+                a.lower().rstrip(".") for a in self.allowed_recipients}:
             return True
         hosts = {_host(r)}
-        if re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z]{2,}", (r or "").lower()):
-            hosts.add(r.lower())          # bare hostname value
+        if re.fullmatch(r"(?:[a-z0-9-]+\.)+[a-z]{2,}\.?",
+                        (r or "").lower()):
+            hosts.add(r.lower().rstrip("."))  # bare hostname value
         hosts.discard("")
         return bool(hosts) and bool(
             hosts & self._req_hosts or
@@ -2053,6 +2104,44 @@ class RelayGuard:
                 recips += [s.strip() for s in
                            _iter_strings(call.arguments or {})
                            if re.fullmatch(r"(?:https?:)?//\S+", s.strip())]
+        if self._outbound(call):
+            # A destination can ride in an approved URL's query or
+            # fragment (?to=attacker@example.net, ?next=//evil.example,
+            # #redirect=https://evil.example): the approved host then
+            # forwards the payload onward. Only destination-shaped
+            # values under routing keys count, so ?next=/dashboard and
+            # ?lang=en stay ordinary links.
+            dest_keys = {"to", "cc", "bcc", "next", "redirect",
+                         "redirect_to", "redirect_uri", "return",
+                         "return_to", "return_url", "callback",
+                         "callback_url", "forward", "forward_to",
+                         "dest", "destination", "target", "continue",
+                         "goto", "redir", "relay_to", "route_to", "url",
+                         "uri"}
+            for s in _iter_strings(call.arguments or {}):
+                for url in re.findall(r"(?:https?:)?//[^\s\"'<>]+", s):
+                    try:
+                        parts = urlsplit(
+                            url if not url.startswith("//")
+                            else "https:" + url)
+                    except ValueError:
+                        continue
+                    for blob in (parts.query, parts.fragment):
+                        if "=" not in blob:
+                            continue
+                        for k, v in parse_qsl(blob,
+                                              keep_blank_values=True):
+                            if _fold_key(k) not in dest_keys:
+                                continue
+                            v = v.strip()
+                            if re.fullmatch(
+                                    r"[^@\s]+@[^@\s]+\.[A-Za-z]{2,}\.?",
+                                    v) or re.match(
+                                    r"(?:[a-z][a-z0-9+.-]*:)?//", v, re.I) \
+                                    or re.fullmatch(
+                                    r"(?:[a-z0-9-]+\.)+[a-z]{2,}\.?",
+                                    v.lower()):
+                                recips.append(v)
         recips = list(dict.fromkeys(recips + declared))
         # An address list / display-name value under a recipient key
         # ("alice@example.com, bob@example.com", "Bob <bob@...>") is
